@@ -24,6 +24,7 @@ from ..utils.mesh import (
     face_vertices,
     mark_not_unwrapped,
     move_to_collection,
+    write_painted_faces,
 )
 from ..utils.paths import clear_io_dir, get_io_dir_paths, get_preferences
 from ..utils.ui import popup, set_status, switch_solid_color, tag_redraw
@@ -36,6 +37,7 @@ STATUS_SECONDS = 5
 DISPATCH_SECONDS = 0.1
 QUEUED_DISPATCH_SECONDS = 0.02
 TRANSFER_PROGRESS_SHARE = 0.4
+PREPARATION_PROGRESS_SHARE = 0.2
 # sidebar rebuilds during a click drop the click
 PANEL_REDRAW_SECONDS = 1.0
 
@@ -61,7 +63,15 @@ class SettingsCopy:
 PendingTransfer = namedtuple(
     "PendingTransfer", ["job", "output", "pack_index", "name", "started_at"]
 )
-Preparing = namedtuple("Preparing", ["name", "cancel"])
+
+
+class Preparing:
+    def __init__(self, name, cancel):
+        self.name = name
+        self.cancel = cancel
+        self.fraction = 0.0
+
+
 EngineFailure = namedtuple("EngineFailure", ["unwrap", "handle", "detail"])
 STOP_SECONDS = 180
 
@@ -368,23 +378,38 @@ class UnwrapManager:
     def _update_progress_bar(self):
         active = self.active
         pieces = active + [unwrap for unwrap, _ in self.results]
-        if not pieces:
+        if not pieces and not self.preparing:
             return
         engine = numpy.array(
             [unwrap.progress for unwrap in active]
             + [(1.0, 0.0, 0.0)] * len(self.results)
-        )
+        ).reshape(-1, 3)
         jobs = [unwrap.transfer_uvs_job for unwrap in pieces]
         has_transfer = numpy.array(
-            [job is not None and not job.settled for job in jobs]
+            [job is not None and not job.settled for job in jobs], dtype=bool
         )
         reported = {entry.job: entry.job.progress for entry in self.pending_transfers}
-        transferred = numpy.array([reported.get(job, 0.0) for job in jobs])
+        transferred = numpy.array([reported.get(job, 0.0) for job in jobs], dtype=float)
         share = TRANSFER_PROGRESS_SHARE * has_transfer
-        progress = engine * (1 - share)[:, None]
-        progress[:, 0] += share * transferred
-        progress[:, 2] += share * (1 - transferred)
-        progress = progress.mean(axis=0)
+        piece_progress = engine * (1 - share)[:, None]
+        piece_progress[:, 0] += share * transferred
+        piece_progress[:, 2] += share * (1 - transferred)
+
+        rows_by_object = {}
+        for unwrap, row in zip(pieces, piece_progress):
+            rows_by_object.setdefault(unwrap.input_name, []).append(row)
+        prepared = {unwrap.input_name for unwrap in pieces if unwrap.had_preparation}
+        share = PREPARATION_PROGRESS_SHARE
+        object_progress = []
+        for name, rows in rows_by_object.items():
+            row = numpy.mean(rows, axis=0)
+            if name in prepared:
+                row = share * numpy.array((1.0, 0.0, 0.0)) + (1 - share) * row
+            object_progress.append(row)
+        for entry in self.preparing:
+            done = share * entry.fraction
+            object_progress.append(numpy.array((done, 0.0, 1 - done)))
+        progress = numpy.mean(object_progress, axis=0)
         if get_preferences().show_progress_bar and not numpy.array_equal(
             progress, self.progress
         ):
@@ -512,17 +537,34 @@ class UnwrapManager:
         self._restore_face_data(pieces, output, "material_index", "material_indices")
         self._restore_face_data(pieces, output, "use_smooth", "face_smooth")
         self._restore_overrides(pieces, output)
+        if unwrap.transfer_uvs_job is not None:
+            self._restore_painted_faces(pieces, output)
         add_shading_modifiers(output, export.shading_modifiers)
 
-        if unwrap.preserve_job is not None:
-            unwrap.preserve_job.finish(output, added_edges)
+        preserve_job = next(
+            (piece.preserve_job for piece in pieces if piece.preserve_job is not None),
+            None,
+        )
+        if preserve_job is not None:
+            preserve_job.finish(output, added_edges)
 
         if unwrap.hide_job is not None:
             unwrap.hide_job.finish()
 
         symmetrize_job = unwrap.symmetrize_job
         if symmetrize_job is not None:
-            symmetrize_job.finish(output, unwrap.matrix)
+            symmetric = numpy.concatenate(
+                [
+                    numpy.full(piece.export.vertex_count, piece.symmetric)
+                    for piece in pieces
+                ]
+            )
+            if len(symmetric) != len(output.data.vertices):
+                raise RuntimeError(
+                    f"the output has {len(output.data.vertices)} vertices"
+                    f" for {len(symmetric)} exported"
+                )
+            symmetrize_job.finish(output, unwrap.matrix, symmetric)
 
         if any(piece.preseeded for piece in pieces):
             face_count = len(output.data.polygons)
@@ -551,6 +593,9 @@ class UnwrapManager:
         if weld_job is not None and unwrap.transfer_uvs_job is None:
             weld_job.finish(output)
             self._pack_topology.pop(output, None)
+
+        if unwrap.copy_modifiers_job is not None:
+            unwrap.copy_modifiers_job.finish(output)
 
         edit_restore([output], show_seams)
 
@@ -674,6 +719,17 @@ class UnwrapManager:
                 name, OVERRIDE_ATTRIBUTES[name], "FACE"
             )
             attribute.data.foreach_set("value", values)
+
+    def _restore_painted_faces(self, pieces, output):
+        painted = numpy.concatenate([piece.export.painted_faces for piece in pieces])
+        if not painted.any():
+            return
+        if len(painted) != len(output.data.polygons):
+            raise RuntimeError(
+                f"the output has {len(output.data.polygons)} faces"
+                f" for {len(painted)} exported"
+            )
+        write_painted_faces(output.data, painted)
 
     def _restore_vertex_groups(self, pieces, output):
         combined = {}

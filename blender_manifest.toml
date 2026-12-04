@@ -8,8 +8,9 @@ copyright = ["2022-2026 Daniel Boxer"]
 
 id = "uvgami"
 name = "UV-Gami"
-version = "2.3.0"
+version = "2.5.0"
 blender_version_min = "4.3.0"
+platforms = ["windows-x64", "windows-arm64", "linux-x64", "macos-arm64"]
 tagline = "Automatic UV unwrapping"
 website = "https://uvgami.com"
 
@@ -18,4 +19,4 @@ tags = ["UV"]
 
 [permissions]
 files = "Import/export OBJ"
-network = "Download the unwrapping engines from GitHub releases"
+network = "Download the unwrapping engines"

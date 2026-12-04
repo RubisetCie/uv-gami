@@ -7,20 +7,24 @@ from mathutils import Matrix, Vector
 
 # from mathutils.kdtree import KDTree
 from .hard_surface import apply_seams
-from .no_bpy import fit_uvs_keeping_area
+from .no_bpy import SURFACE_MODE_CODES, fit_uvs_keeping_area
 from .no_bpy.mesh import face_starts, lowest_index_part_labels
+from .no_bpy.mesh_reads import vertex_normal_array
 from .no_bpy.proxy import dense_subset, start_proxy_transfer
-from .symmetry import cut_on_axis
+from .symmetry import cut_on_axis, mirror_geometry, part_geometry
 from .unwrap.job import Transfer, apply_island_uvs_and_seams, island_edges_on_mesh
 from .utils.mesh import (
+    activate_uv_layer,
     check_exists,
     corner_uvs,
     edge_vertex_pairs,
     face_vertices,
     loop_vertices_and_face_sizes,
     new_bmesh,
+    painted_faces,
     set_bmesh,
     set_loop_uvs,
+    symmetric_faces,
     triangulate_mesh,
     vertex_position_array,
 )
@@ -47,21 +51,51 @@ def part_triangles(data):
     return PartTriangles(labels, part_labels, counts)
 
 
-def needs_proxy(obj, target_faces, parts=None):
-    if triangle_count(obj) <= target_faces:
+PROXY_TARGET_FACES = 5000
+PROXY_AUTO_TRIGGER_FACES = 20000
+
+
+def proxy_trigger_faces(props):
+    if props.proxy_mode == "AUTO":
+        return PROXY_AUTO_TRIGGER_FACES
+    return PROXY_TARGET_FACES
+
+
+def auto_proxy_triangle_counts(
+    triangle_counts, face_part, surface_modes, hard_surface_faces
+):
+    counts = triangle_counts.copy()
+    is_hard = numpy.zeros(len(counts), dtype=bool)
+    is_hard[face_part[surface_modes == SURFACE_MODE_CODES["HARD"]]] = True
+    counts[is_hard & (counts <= hard_surface_faces)] = 0
+    return counts
+
+
+def parts_for_auto_proxy(parts, mesh, surface_modes, hard_surface_faces):
+    corners, totals = loop_vertices_and_face_sizes(mesh)
+    face_labels = parts.vertex_labels[corners[face_starts(totals)]]
+    face_part = numpy.searchsorted(parts.part_labels, face_labels)
+    counts = auto_proxy_triangle_counts(
+        parts.triangle_counts, face_part, surface_modes, hard_surface_faces
+    )
+    return parts._replace(triangle_counts=counts)
+
+
+def needs_proxy(obj, trigger_faces, parts=None):
+    if triangle_count(obj) <= trigger_faces:
         return False
     if parts is None:
         parts = part_triangles(obj.data)
-    return int(parts.triangle_counts.max()) > target_faces
+    return int(parts.triangle_counts.max()) > trigger_faces
 
 
-def make_proxy(obj, target_faces, parts=None):
+def make_proxy(obj, trigger_faces, parts=None):
     if parts is None:
         parts = part_triangles(obj.data)
-    if not needs_proxy(obj, target_faces, parts):
+    if not needs_proxy(obj, trigger_faces, parts):
         return False
     labels, part_labels, counts = parts
-    over = numpy.flatnonzero(counts > target_faces).tolist()
+    over = numpy.flatnonzero(counts > trigger_faces).tolist()
     triangles = triangle_count(obj)
 
     modifiers = []
@@ -69,7 +103,7 @@ def make_proxy(obj, target_faces, parts=None):
     # each decimate ratio is a fraction of the previous modifier's output
     remaining = triangles
     for part in over:
-        target = remaining - (int(counts[part]) - target_faces)
+        target = remaining - (int(counts[part]) - PROXY_TARGET_FACES)
         modifier = obj.modifiers.new("UVgami Proxy", "DECIMATE")
         modifier.ratio = target / remaining
         remaining = target
@@ -113,6 +147,18 @@ def values_carried_through(obj, attribute_name, values, operation):
     return carried
 
 
+RESOLVED_MODE_ATTRIBUTE = "uvgami_resolved_surface_mode"
+
+
+def make_proxy_with_modes(obj, trigger_faces, parts, surface_modes):
+    return values_carried_through(
+        obj,
+        RESOLVED_MODE_ATTRIBUTE,
+        surface_modes,
+        lambda: make_proxy(obj, trigger_faces, parts),
+    )
+
+
 SOURCE_FACE_ATTRIBUTE = "uvgami_proxy_source_face"
 
 
@@ -120,14 +166,21 @@ def mirror_proxy(obj, symmetry):
     center = Vector(symmetry.center)
 
     def mirror():
-        cut_on_axis(obj, center, symmetry.axis, symmetry.tolerance, symmetry.kept_side)
+        cut_on_axis(
+            obj,
+            center,
+            symmetry.axis,
+            symmetry.tolerance,
+            symmetry.kept_side,
+            symmetric_faces(obj.data),
+        )
         bm = new_bmesh(obj)
-        bmesh.ops.mirror(
+        mirror_geometry(
             bm,
-            geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
-            matrix=Matrix.Translation(-center),
-            merge_dist=symmetry.tolerance,
-            axis=symmetry.axis,
+            part_geometry(bm, symmetric_faces(obj.data)),
+            symmetry.axis,
+            Matrix.Translation(-center),
+            symmetry.tolerance,
         )
         set_bmesh(bm, obj)
 
@@ -198,12 +251,6 @@ def _inverted(face):
 #     return Matrix.Scale(1 / max(high - low), 4) @ Matrix.Translation(-(low + high) / 2)
 
 
-def _vertex_normals(data):
-    flat = numpy.empty(len(data.vertices) * 3)
-    data.vertices.foreach_get("normal", flat)
-    return flat.reshape(-1, 3)
-
-
 # # candidates to pick a facing match from when snapping a cut vertex
 # NEAREST_VERTS = 8
 
@@ -264,10 +311,10 @@ def _vertex_normals(data):
 #         out_matrix = output.matrix_world
 #     nearest = facing_matcher(
 #         vertex_position_array(input_mesh.data),
-#         _vertex_normals(input_mesh.data),
+#         vertex_normal_array(input_mesh.data),
 #         numpy.array(matrix, dtype=numpy.float64),
 #         vertex_position_array(output.data),
-#         _vertex_normals(output.data),
+#         vertex_normal_array(output.data),
 #         numpy.array(out_matrix, dtype=numpy.float64),
 #     )
 #     return nearest(
@@ -287,7 +334,7 @@ def transfer_inputs(input_mesh, output):
     corners, totals = loop_vertices_and_face_sizes(data)
     dense = {
         "positions": vertex_position_array(data),
-        "normals": _vertex_normals(data),
+        "normals": vertex_normal_array(data),
         "matrix": numpy.array(input_mesh.matrix_world, dtype=numpy.float64),
         "corners": corners,
         "face_sizes": totals,
@@ -298,6 +345,7 @@ def transfer_inputs(input_mesh, output):
         "matrix": numpy.array(output.matrix_world, dtype=numpy.float64),
         "faces": face_vertices(output_data),
         "corner_uvs": corner_uvs(output_data),
+        "painted_faces": painted_faces(output_data),
     }
     return dense, proxy
 
@@ -305,20 +353,28 @@ def transfer_inputs(input_mesh, output):
 class ProxyUVs(Transfer):
     allows_missing_pieces = False
 
+    def __init__(self, input_mesh, *, border_edges=(), mirror=None):
+        super().__init__(input_mesh)
+        self.border_edges = border_edges
+        self.mirror = mirror
+
     def _extract(self, target, output):
         return transfer_inputs(target, output)
 
     def _begin(self, inputs):
         self.task = start_proxy_transfer(
-            tools_command(), get_extension_dir_path() / "proxy", *inputs
+            tools_command(),
+            get_extension_dir_path() / "proxy",
+            *inputs,
+            border_edges=self.border_edges,
+            mirror=self.mirror,
         )
 
     def _apply(self, target, result):
         seams, uvs = result
         data = target.data
         apply_seams(data, seams)
-        if not data.uv_layers:
-            data.uv_layers.new()
+        activate_uv_layer(data)
         set_loop_uvs(data, uvs)
         return 0
 
@@ -326,10 +382,15 @@ class ProxyUVs(Transfer):
 class ProxyCopyUVs(ProxyUVs):
     repack_input = False
 
+    def __init__(self, input_mesh, *, border_edges, mirror, keep_quads):
+        super().__init__(input_mesh, border_edges=border_edges, mirror=mirror)
+        self.keep_quads = keep_quads
+
     def _target(self, input_mesh):
         target = input_mesh.copy()
         target.data = input_mesh.data.copy()
-        triangulate_mesh(target.data)
+        if not self.keep_quads:
+            triangulate_mesh(target.data)
         return target
 
     def _show(self):

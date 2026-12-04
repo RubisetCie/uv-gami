@@ -12,6 +12,7 @@ from .engine_run import (
     write_obj,
 )
 from .mesh import faces_from_arrays
+from .symmetry import write_face_mask
 from .worker import remove_folder
 
 ENGINE_INPUT_STEM = "mesh"
@@ -37,23 +38,9 @@ ENGINE_INPUT_STEM = "mesh"
 SURFACE_MODE_CODES = {"ORGANIC": 1, "HARD": 2, "AUTO": 3}
 
 SegmentRegions = collections.namedtuple(
-    "SegmentRegions", "surface_modes border_edges region_count labels"
+    "SegmentRegions",
+    "surface_modes border_edges region_count labels fine_labels hand_edited",
 )
-
-# exposure only breaks ties
-VISIBILITY_SHARE = 0.1
-
-
-def restriction_weights(painted, exposure):
-    weights = {
-        vertex: VISIBILITY_SHARE * share
-        for vertex, share in (exposure or {}).items()
-        if share > 0
-    }
-    for vertex, weight in (painted or {}).items():
-        weights[vertex] = max(weights.get(vertex, 0.0), weight)
-    return weights or None
-
 
 HARDSURFACE_SEAMS_NAME = "seams.txt"
 RESOLVED_MODES_NAME = "modes.txt"
@@ -115,10 +102,8 @@ def _write_weights(path, weights):
         )
 
 
-def write_modes(path, surface_modes):
-    path.write_text(
-        "".join(f"{mode}\n" for mode in numpy.asarray(surface_modes).tolist())
-    )
+def write_face_values(path, values):
+    path.write_text("".join(f"{value}\n" for value in numpy.asarray(values).tolist()))
 
 
 def resolved_surface_modes(
@@ -131,7 +116,7 @@ def resolved_surface_modes(
     try:
         obj_path = folder / f"{ENGINE_INPUT_STEM}.obj"
         write_obj(obj_path, positions, faces)
-        write_modes(folder / f"{ENGINE_INPUT_STEM}_modes", surface_modes)
+        write_face_values(folder / f"{ENGINE_INPUT_STEM}_modes", surface_modes)
         modes_path = folder / RESOLVED_MODES_NAME
         args = [*command.args, "classify", obj_path, modes_path]
         run = _start(folder, args, command.env, modes_path, len(faces), _read_modes)
@@ -151,29 +136,39 @@ def preseed_job(
     corners,
     totals,
     weights,
-    exposure,
     plane,
     surface_modes,
+    material_indices,
     angle,
     split_target,
     cancelled=None,
+    progress=None,
 ):
     faces = faces_from_arrays(corners, totals)
     folder = new_run_folder(workdir)
+    stage_count = 1
+
+    def stage_progress(stage):
+        if progress is None:
+            return None
+        return lambda fraction: progress((stage + fraction) / stage_count)
+
     try:
         obj_path = folder / f"{ENGINE_INPUT_STEM}.obj"
         write_obj(obj_path, positions.tolist(), faces)
-        _write_weights(
-            folder / f"{ENGINE_INPUT_STEM}_weights",
-            restriction_weights(weights, exposure),
-        )
-        write_modes(folder / f"{ENGINE_INPUT_STEM}_modes", surface_modes)
+        _write_weights(folder / f"{ENGINE_INPUT_STEM}_weights", weights)
+        write_face_values(folder / f"{ENGINE_INPUT_STEM}_modes", surface_modes)
+        if material_indices is not None:
+            write_face_values(
+                folder / f"{ENGINE_INPUT_STEM}_materials", material_indices
+            )
         plane_args = []
         if plane is not None:
-            axis, partners = plane
+            axis, partners, symmetric = plane
             (folder / f"{ENGINE_INPUT_STEM}_partners").write_text(
                 "".join(f"{vertex} {image}\n" for vertex, image in partners.items())
             )
+            write_face_mask(folder / f"{ENGINE_INPUT_STEM}_symmetric", symmetric)
             _write_weights(folder / f"{ENGINE_INPUT_STEM}_painted", weights)
             halves = folder / HALVES_NAME
             halves_args = [
@@ -190,6 +185,7 @@ def preseed_job(
                 ),
                 cancelled,
             )
+            stage_count = count + 1
             for index in range(count):
                 engine_args = [
                     *optcuts.engine_command,
@@ -200,7 +196,7 @@ def preseed_job(
                     *optcuts.engine_args,
                 ]
                 run = _start(folder, engine_args, optcuts.env, None, 0, _read_nothing)
-                poll_run(run, cancelled)
+                poll_run(run, cancelled, stage_progress(index))
             plane_args = ["--plane-axis", axis, "--halves", halves]
         uvs_path = folder / HARDSURFACE_UVS_NAME
         args = [
@@ -216,7 +212,7 @@ def preseed_job(
             *plane_args,
         ]
         run = _start(folder, args, command.env, uvs_path, len(faces), _read_hardsurface)
-        return poll_run(run, cancelled)
+        return poll_run(run, cancelled, stage_progress(stage_count - 1))
     finally:
         remove_folder(folder)
 

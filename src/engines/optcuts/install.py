@@ -7,14 +7,14 @@ from ..binary_engine import (
     UVGAMI_OT_delete_engine,
 )
 
+PROXY_MODE_DEFAULT = "AUTO"
 # must match the optcuts engine VERSION
-OPTCUTS_VERSION = "1.23.1"
+OPTCUTS_VERSION = "1.25.1"
 OPTCUTS_MINIMUM_VERSION = "1.23.0"
 OPTCUTS_ARCHIVE_SHA256S = {
-    "windows": "c545846fd2c711cd9cef90b3e9940d7acc60d3f34f258c4fb30cb434c975d4bd",
-    "linux": "6ec848c160002968c8af7d76c0381f1331239822c5ca2d787f0d2912db4c5531",
-    "macos-x64": "1ce3202978e1cec7396d3c8fe6c3876f23e001f784e3899569ce1ef6dea29448",
-    "macos-arm64": "96c0983e6c0dc6e6d5ef88afbc556fa77819f9c96ad68ff9a5177409f6d966cd",
+    "windows": "94216a26842cfda4573c61d38f59f1a67a471df469d79b3a5694bf6c58da0389",
+    "linux": "5809927677afd7dbbf9cae6faf80a3f03caa81b7826f3c99a157dab2c28d37e5",
+    "macos-arm64": "28dcaa5d8f7d376b0d6d74fa6520e4513214443e28bdcc236bd2db315fb9cddc",
 }
 OPTCUTS = EngineRelease(
     "optcuts",
@@ -36,7 +36,9 @@ class OptcutsInstall(BinaryEngine):
     release = OPTCUTS
     supports_keep_quads = True
     supports_hard_surface = True
+    supports_painted_islands = True
     keeps_plane_vertices_on_u_zero = True
     supports_regions = True
     supports_symmetry = True
+    supports_material_seams = True
     classes = (UVGAMI_OT_install_optcuts, UVGAMI_OT_delete_engine)

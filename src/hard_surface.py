@@ -2,12 +2,12 @@ import functools
 
 import numpy
 
-from .guides import exposure_weights
 from .no_bpy import OptcutsRun, preseed_job
 from .no_bpy.island_repair import finish_uvs
 from .no_bpy.mesh import corners_of_faces, undirected_edge_keys
 from .no_bpy.worker import WorkerProcess
 from .utils.mesh import (
+    activate_uv_layer,
     edge_vertex_pairs,
     face_uvs,
     loop_starts,
@@ -85,7 +85,16 @@ def apply_loop_uvs(mesh, uvs, faces):
     set_loop_uvs(mesh, coords)
 
 
-def preseed_work(obj, angle, split_target, engine_args, weights, surface_modes, plane):
+def preseed_work(
+    obj,
+    angle,
+    split_target,
+    engine_args,
+    weights,
+    surface_modes,
+    material_indices,
+    plane,
+):
     mesh = obj.data
     worker = WorkerProcess(
         preseed_job,
@@ -94,9 +103,9 @@ def preseed_work(obj, angle, split_target, engine_args, weights, surface_modes, 
         get_extension_dir_path() / "preseed",
         *mesh_arrays(mesh),
         weights,
-        exposure_weights(obj),
         plane,
         surface_modes,
+        material_indices,
         angle,
         split_target,
     )
@@ -107,8 +116,7 @@ def _apply_preseed(mesh, result):
     if result is None:
         return False
     apply_seams(mesh, result.seams)
-    if not mesh.uv_layers:
-        mesh.uv_layers.new()
+    activate_uv_layer(mesh)
     apply_loop_uvs(mesh, result.uvs, result.flattened_faces)
     return True
 

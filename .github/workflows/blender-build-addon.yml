@@ -12,13 +12,8 @@ on:
         type: boolean
         required: true
         default: true
-      build_macos_x64:
-        description: Build MacOS x64 tools
-        type: boolean
-        required: true
-        default: true
-      build_macos_arm64:
-        description: Build MacOS ARM64 tools
+      build_macos:
+        description: Build MacOS tools
         type: boolean
         required: true
         default: true
@@ -37,16 +32,14 @@ jobs:
         env:
           BUILD_LINUX: ${{ github.event.inputs.build_linux == 'true' && '1' || '0' }}
           BUILD_WINDOWS: ${{ github.event.inputs.build_windows == 'true' && '1' || '0' }}
-          BUILD_MACOS_X64: ${{ github.event.inputs.build_macos_x64 == 'true' && '1' || '0' }}
-          BUILD_MACOS_ARM64: ${{ github.event.inputs.build_macos_arm64 == 'true' && '1' || '0' }}
+          BUILD_MACOS: ${{ github.event.inputs.build_macos == 'true' && '1' || '0' }}
         run: |
-          [[ $BUILD_LINUX = '1' || $BUILD_WINDOWS = '1' || $BUILD_MACOS_X64 = '1' || $BUILD_MACOS_ARM64 = '1' ]] || exit 0
+          [[ $BUILD_LINUX = '1' || $BUILD_WINDOWS = '1' || $BUILD_MACOS = '1' ]] || exit 0
           gh release download "v$VERSION" -R 'https://github.com/danielboxer/UVgami' -p 'UVgami.zip' --dir package
           mkdir bin; cd package; unzip *.zip
           if [ $BUILD_LINUX = '1' ]; then mv bin/linux ../bin/; fi
           if [ $BUILD_WINDOWS = '1' ]; then mv bin/windows ../bin/; fi
-          if [ $BUILD_MACOS_X64 = '1' ]; then mv bin/macos-x64 ../bin/; fi
-          if [ $BUILD_MACOS_ARM64 = '1' ]; then mv bin/macos-arm64 ../bin/; fi
+          if [ $BUILD_MACOS = '1' ]; then mv bin/macos-arm64 ../bin/; fi
       - name: Building Addon
         run: zip -9 -r -Z bzip2 "${ADDONNAME}-${VERSION}.zip" blender_manifest.toml __init__.py src bin
       - name: Draft Release

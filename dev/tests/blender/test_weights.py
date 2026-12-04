@@ -1,10 +1,22 @@
 import bpy
+import numpy
 import pytest
-from blender_fixtures import add_sphere, addon, needs_engine, select
+from blender_fixtures import (
+    CAP_OUTLINE_Z,
+    CAP_PAINT_Z,
+    SEAM_RESTRICTIONS_GROUP,
+    add_sphere,
+    addon,
+    needs_engine,
+    needs_partuv,
+    needs_xatlas,
+    paint_cap,
+    select,
+    uv_islands,
+)
 
 pytestmark = [needs_engine, pytest.mark.smoke]
 
-SEAM_RESTRICTIONS_GROUP = addon.src.guides.SEAM_RESTRICTIONS_GROUP
 vertex_positions = addon.src.utils.mesh.vertex_positions
 
 OUTPUT_NAME = "sphere_unwrapped"
@@ -30,6 +42,112 @@ def top_half_seams(obj):
         for edge in obj.data.edges
         if edge.use_seam and sum(positions[v][2] for v in edge.vertices) / 2 > 0
     )
+
+
+def cap_seams(obj):
+    positions = vertex_positions(obj.data)
+    seams = set()
+    for edge in obj.data.edges:
+        ends = [positions[v] for v in edge.vertices]
+        if edge.use_seam and min(end[2] for end in ends) > CAP_OUTLINE_Z - 0.01:
+            seams.add(tuple(sorted(tuple(round(c, 4) for c in end) for end in ends)))
+    return seams
+
+
+def cap_islands(obj):
+    positions = vertex_positions(obj.data)
+    polygons = obj.data.polygons
+    return [
+        island
+        for island in uv_islands(obj.data)
+        if all(
+            positions[v][2] > CAP_OUTLINE_Z - 0.01 for v in polygons[island[0]].vertices
+        )
+    ]
+
+
+def test_paint_cuts_a_symmetric_cap_out_as_one_island(unwrap, outputs):
+    props = bpy.context.scene.uvgami
+    props.use_weights = True
+    sphere = add_sphere("sphere")
+    paint_cap(sphere, one_sided=False)
+    select([sphere])
+    unwrap()
+    both_sides = outputs()[OUTPUT_NAME]
+    both_sides_seams = cap_seams(both_sides)
+    islands = cap_islands(both_sides)
+
+    bpy.data.objects.remove(both_sides)
+    bpy.data.objects.remove(sphere)
+    sphere = add_sphere("sphere")
+    paint_cap(sphere, one_sided=True)
+    select([sphere])
+    unwrap()
+
+    assert len(islands) == 1
+    assert all(
+        min(end[2] for end in seam) < CAP_OUTLINE_Z + 0.01 for seam in both_sides_seams
+    )
+    assert both_sides_seams
+    assert cap_seams(outputs()[OUTPUT_NAME]) == both_sides_seams
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        pytest.param("XATLAS", marks=needs_xatlas),
+        pytest.param("PARTUV", marks=needs_partuv),
+    ],
+)
+def test_other_engines_cut_the_painted_cap_out_as_one_island(unwrap, outputs, engine):
+    props = bpy.context.scene.uvgami
+    props.use_weights = True
+    props.partuv.segmentation = "GEOMETRIC"
+    sphere = add_sphere("sphere")
+    paint_cap(sphere, one_sided=False)
+    select([sphere])
+    unwrap(engine)
+
+    output = outputs()[OUTPUT_NAME]
+    assert len(cap_islands(output)) == 1
+    assert cap_seams(output)
+    assert all(
+        min(end[2] for end in seam) < CAP_OUTLINE_Z + 0.01 for seam in cap_seams(output)
+    )
+
+
+def test_paint_outline_on_a_stored_region_border_still_unwraps(unwrap, outputs):
+    props = bpy.context.scene.uvgami
+    props.use_weights = True
+    props.split_regions = True
+    sphere = add_sphere("sphere")
+    paint_cap(sphere, one_sided=False)
+    mesh = sphere.data
+    positions = vertex_positions(mesh)
+    in_cap = [
+        2 * sum(positions[v][2] > CAP_PAINT_Z for v in polygon.vertices)
+        >= len(polygon.vertices)
+        for polygon in mesh.polygons
+    ]
+    faces_of_edge = {}
+    for polygon in mesh.polygons:
+        for key in polygon.edge_keys:
+            faces_of_edge.setdefault(key, []).append(polygon.index)
+    border = [
+        len({in_cap[face] for face in faces_of_edge[edge.key]}) == 2
+        for edge in mesh.edges
+    ]
+    addon.src.segmentation.write_regions(
+        mesh,
+        numpy.where(in_cap, 1, 2),
+        numpy.array(border),
+        numpy.zeros(len(border), dtype=bool),
+    )
+    select([sphere])
+    unwrap()
+
+    output = outputs()[OUTPUT_NAME]
+    assert len(cap_islands(output)) == 1
 
 
 # def group_weights(obj):

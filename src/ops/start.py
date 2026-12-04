@@ -4,7 +4,7 @@ import bpy
 
 from ..engines import ENGINES, active_engine
 from ..no_bpy import EngineError
-from ..proxy import needs_proxy, part_triangles, triangle_count
+from ..proxy import needs_proxy, part_triangles, proxy_trigger_faces, triangle_count
 from ..ui.props import describe_settings, unwrap_settings
 from ..unwrap.handler import handle_start_error
 from ..unwrap.logger import logger
@@ -12,8 +12,8 @@ from ..unwrap.manager import manager
 from ..unwrap.session import MeshInput, SessionBuilder
 from ..utils.mesh import deselect_all, is_shading_modifier
 from ..utils.paths import get_preferences
-from ..utils.ui import tag_redraw
 from ..utils.uvgami_tools import tools_command
+from .plan import stop_plan
 
 PreparedMeshes = namedtuple("PreparedMeshes", ["inputs", "reports", "input_sizes"])
 
@@ -89,7 +89,7 @@ class UVGAMI_OT_start(bpy.types.Operator):
 
             manager.pieces_still_arriving += 1
             manager.start(engine, engine_ctx)
-            tag_redraw()
+            stop_plan()
 
             for level, text in prepared.reports:
                 self.report({level}, text)
@@ -150,16 +150,25 @@ def prepare_meshes(context, engine):
         input_sizes.append((obj.name, triangles))
         parts = part_triangles(copy_object.data) if engine.uses_proxy(props) else None
         proxied = parts is not None and needs_proxy(
-            copy_object, props.proxy_faces, parts
+            copy_object, proxy_trigger_faces(props), parts
         )
-        if proxied or props.transfer_uvs:
+        modifiers_cleared = proxied or props.transfer_uvs
+        if modifiers_cleared:
             copy_object.modifiers.clear()
         else:
             applied, failed = _apply_modifiers(context, copy_object)
             applied_modifiers |= applied
             unapplied_modifiers += [f"{obj.name} {failure}" for failure in failed]
 
-        inputs.append(MeshInput(copy_object, obj, obj.name, parts if proxied else None))
+        inputs.append(
+            MeshInput(
+                copy_object,
+                obj,
+                obj.name,
+                parts if proxied else None,
+                modifiers_cleared=modifiers_cleared,
+            )
+        )
 
     reports = []
     if skipped:

@@ -14,7 +14,7 @@
       ],
       "id": "uvgami",
       "name": "UVgami",
-      "version": "2.3.0",
+      "version": "2.5.0",
       "blender_version_min": "4.3.0",
       "tagline": "Automatic UV unwrapping",
       "website": "https://uvgami.com",
@@ -23,11 +23,11 @@
       ],
       "permissions": {
         "files": "Import/export OBJ",
-        "network": "Download the unwrapping engines from GitHub releases"
+        "network": "Download the unwrapping engines"
       },
-      "archive_url": "https://github.com/danielboxer/UVgami/releases/download/v2.3.0/UVgami.zip",
-      "archive_size": 3533810,
-      "archive_hash": "sha256:38976ba74c6e7b6dca89ec3d81684a3352bea8d8bd117004ef99d483ec7dc91d"
+      "archive_url": "https://github.com/danielboxer/UVgami/releases/download/v2.5.0/UVgami.zip",
+      "archive_size": 2845171,
+      "archive_hash": "sha256:2149d14bb2fcf07930f5c268003fa71e5f95842a72af5727f56ef907f2b96d00"
     }
   ]
 }

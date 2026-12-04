@@ -4,6 +4,7 @@ from collections import namedtuple
 import bpy
 
 from ..engines import ENGINES, active_engine, installed_engines
+from ..engines.optcuts.install import PROXY_MODE_DEFAULT
 from ..utils.paths import get_addon_id
 from ..utils.ui import is_non_default, only_active
 
@@ -33,12 +34,13 @@ SETTING_ICONS_AND_LABELS = {
     "split_regions": IconAndLabel("MOD_EXPLODE", "Segmentation"),
     "import_uvs": IconAndLabel("IMPORT", "Import UVs"),
     "use_weights": IconAndLabel("MOD_VERTEX_WEIGHT", "Weights"),
-    "use_proxy": IconAndLabel("MOD_DECIM", "Proxy"),
+    "proxy_mode": IconAndLabel("MOD_DECIM", "Proxy"),
     "stack_similar": IconAndLabel("LINKED", "Stack Similar"),
     "symmetry": IconAndLabel("MOD_MIRROR", "Symmetry"),
     "unwrap_timeout": IconAndLabel("TIME", "Timeout"),
     "keep_quads": IconAndLabel("MOD_TRIANGULATE", "Keep Quads"),
     "transfer_uvs": IconAndLabel("MOD_DATA_TRANSFER", "Transfer UVs"),
+    "material_seams": IconAndLabel("MATERIAL", "Material Seams"),
 }
 
 
@@ -66,12 +68,15 @@ def unwrap_settings(props):
             _priority_entry(props),
             _setting_entry(props, "split_regions", supported=engine.supports_regions),
             _setting_entry(props, "import_uvs", supported=import_uvs_shown),
-            _setting_entry(props, "use_weights", supported=engine.supports_guided),
-            _setting_entry(props, "use_proxy", supported=engine.supports_proxy),
+            _setting_entry(props, "use_weights", supported=engine.supports_weights),
+            _setting_entry(props, "proxy_mode", supported=engine.supports_proxy),
             _setting_entry(props, "stack_similar", supported=True),
             _setting_entry(props, "symmetry", supported=True),
             _setting_entry(props, "unwrap_timeout", supported=True),
             _setting_entry(props, "keep_quads", supported=engine.supports_keep_quads),
+            _setting_entry(
+                props, "material_seams", supported=engine.supports_material_seams
+            ),
             _setting_entry(props, "transfer_uvs", supported=True),
         )
     )
@@ -79,7 +84,7 @@ def unwrap_settings(props):
 
 SETTING_VALUES = {
     "unwrap_timeout": lambda props: f"{props.unwrap_timeout} min",
-    "use_proxy": lambda props: f"{props.proxy_faces} tris",
+    "proxy_mode": lambda props: props.proxy_mode.capitalize(),
 }
 
 
@@ -95,7 +100,7 @@ def fix_settings(props):
     return only_active(
         (
             _priority_entry(props),
-            _setting_entry(props, "use_proxy", supported=True),
+            _setting_entry(props, "proxy_mode", supported=True),
             _setting_entry(props, "unwrap_timeout", supported=True),
         )
     )
@@ -152,11 +157,12 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
     )
     keep_quads: bpy.props.BoolProperty(
         name="",
-        description=(
-            "Keep quads and n-gons in the output."
-            " The engine never cuts a seam across a face, so every one is rebuilt"
-        ),
+        description="Keep quads and n-gons in the output",
         default=True,
+    )
+    material_seams: bpy.props.BoolProperty(
+        name="",
+        description="Cut seams and split regions where the material changes",
     )
     max_cores: bpy.props.IntProperty(
         name="",
@@ -174,31 +180,31 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
     )
     area_expand: bpy.props.IntProperty(
         name="",
-        description=(
-            "Grow the selected area by this many face rings to affect a larger area"
-        ),
+        description="Grow the selected area by this many face rings",
         min=0,
         max=10,
         default=1,
     )
     stack_similar: bpy.props.BoolProperty(
         name="",
-        description="Stack repeated mesh pieces by only unwrapping one and copying it",
+        description="Unwrap repeated pieces once and stack the copies",
     )
-    use_proxy: bpy.props.BoolProperty(
-        name="",
+    proxy_mode: bpy.props.EnumProperty(
+        name="Proxy",
         description=(
-            "Unwrap a low poly copy of each part over the face count,"
-            " then transfer the seams to the original."
+            "Unwrap a low poly copy, then transfer the seams to the original."
             " Much faster for high poly meshes"
         ),
-    )
-    proxy_faces: bpy.props.IntProperty(
-        name="",
-        description="Triangle count of the decimated copy",
-        min=100,
-        max=100000,
-        default=20000,
+        items=(
+            (
+                "AUTO",
+                "Auto",
+                "Use a low poly copy for large organic parts and very large hard surface parts",
+            ),
+            ("ON", "On", "Use a low poly copy for every part over 5000 triangles"),
+            ("OFF", "Off", "Unwrap every part at full resolution"),
+        ),
+        default=PROXY_MODE_DEFAULT,
     )
     use_weights: bpy.props.BoolProperty(
         name="", description="Use the painted weights to change the unwrap"
@@ -220,8 +226,7 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
     weight_value: bpy.props.IntProperty(
         name="",
         description=(
-            "Higher values put fewer seams on the painted faces"
-            " and make the unwrap slower"
+            "Higher values mean fewer seams on the painted faces and a slower unwrap"
         ),
         min=1,
         max=5,
@@ -229,10 +234,7 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
     )
     symmetry: bpy.props.BoolProperty(
         name="Symmetry",
-        description=(
-            "Mirror the UV map across the symmetry plane of a symmetrical mesh."
-            " Has no effect on a mesh that isn't symmetrical"
-        ),
+        description="Mirror the UV map on symmetrical meshes",
         default=True,
     )
     # sym_axes: bpy.props.EnumProperty(
@@ -382,6 +384,8 @@ class UVGAMI_AP_preferences(bpy.types.AddonPreferences):
         installable = [
             engine for engine in ENGINES.values() if engine.has_install_controls
         ]
+        if not installable:
+            return
 
         box = layout.box()
         row = box.row()

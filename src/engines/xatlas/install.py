@@ -8,13 +8,12 @@ from ..binary_engine import (
 )
 
 # must match the xatlas engine VERSION
-XATLAS_VERSION = "0.2.6"
+XATLAS_VERSION = "0.2.9"
 XATLAS_MINIMUM_VERSION = "0.2.0"
 XATLAS_ARCHIVE_SHA256S = {
-    "windows": "472852449fe83c7e0c88e69188518d31b1c7bcf0698f856221040a0d0716e7b7",
-    "linux": "00dbba44c02606bd36cd97bf81bb62fa040810e78624943c06a72bf5d690fc99",
-    "macos-x64": "ede9a441500f512406050fc50417fc04f61b188006c269ec0843e9585a679d5b",
-    "macos-arm64": "578701fa34817f1825fbc19310cc5528b77aa9ff20bf92c54acc6feb648346a7",
+    "windows": "449d58878775e2dcc2bc486a5c4f46fa1cf8ffe12ae814aac6ce2bdb29beca82",
+    "linux": "3f84a83ed2bdd3670f4bd3f8399b9d591c6b35fd5c66b86e9219668830ca928e",
+    "macos-arm64": "190ed8af4e7b6ad31e499f1793d8fd199fbe0f63babbdaa87ac1a1f7b46835a3",
 }
 XATLAS = EngineRelease(
     "xatlas",
@@ -36,4 +35,8 @@ class XatlasInstall(BinaryEngine):
     release = XATLAS
     supports_regions = True
     supports_symmetry = True
+    supports_material_seams = True
+    supports_keep_quads = True
+    supports_proxy = True
+    supports_painted_islands = True
     classes = (UVGAMI_OT_install_xatlas, UVGAMI_OT_delete_engine)

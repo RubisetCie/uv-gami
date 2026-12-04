@@ -2,6 +2,7 @@ from collections import namedtuple
 from enum import Enum
 
 import bmesh
+import bmesh.utils
 import bpy
 import numpy
 
@@ -15,6 +16,7 @@ from ..no_bpy.uv_transfer import TransferError, transfer_exact_job
 from ..no_bpy.worker import WorkerProcess
 from ..symmetry import start_symmetry_check
 from ..utils.mesh import (
+    activate_uv_layer,
     check_exists,
     in_object_mode,
     loop_uvs,
@@ -69,6 +71,25 @@ def _carries_seam(edge, uv_layer):
 REMOVE_EDGE_ERROR = "Error removing added edge"
 
 
+def folded_polygons(mesh):
+    triangle_count = len(mesh.loop_triangles)
+    loops = numpy.empty(triangle_count * 3, dtype=numpy.int64)
+    mesh.loop_triangles.foreach_get("loops", loops)
+    polygons = numpy.empty(triangle_count, dtype=numpy.int64)
+    mesh.loop_triangle_polygons.foreach_get("value", polygons)
+
+    corners = loop_uvs(mesh)[loops.reshape(-1, 3)]
+    first = corners[:, 1] - corners[:, 0]
+    second = corners[:, 2] - corners[:, 0]
+    areas = first[:, 0] * second[:, 1] - first[:, 1] * second[:, 0]
+
+    has_negative = numpy.zeros(len(mesh.polygons), dtype=bool)
+    has_negative[polygons[areas < 0]] = True
+    has_positive = numpy.zeros(len(mesh.polygons), dtype=bool)
+    has_positive[polygons[areas > 0]] = True
+    return numpy.flatnonzero(has_negative & has_positive)
+
+
 class Preserve:
     def finish(self, output, added_edges):
         bm = new_bmesh(output)
@@ -86,8 +107,28 @@ class Preserve:
             # optcuts never cuts locked edges unless the input uv map has a seam there
             if not _carries_seam(edge, uv_layer):
                 dissolve_edges.append(edge)
+        dissolved_pairs = [
+            (edge.verts[0].index, edge.verts[1].index) for edge in dissolve_edges
+        ]
 
         bmesh.ops.dissolve_edges(bm, edges=dissolve_edges)
+        set_bmesh(bm, output)
+
+        # blender triangulates polygons in 3D, so polygons convex there but concave in uv fold
+        folded = folded_polygons(output.data)
+        if len(folded) == 0:
+            return
+        bm = new_bmesh(output)
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        splittable = {bm.faces[index] for index in folded}
+        for a, b in dissolved_pairs:
+            first, second = bm.verts[a], bm.verts[b]
+            shared = splittable.intersection(first.link_faces, second.link_faces)
+            if not shared:
+                continue
+            new_face, _ = bmesh.utils.face_split(shared.pop(), first, second)
+            splittable.add(new_face)
         set_bmesh(bm, output)
 
 
@@ -137,6 +178,21 @@ class HideInput:
     def finish(self):
         if check_exists(self.input_mesh):
             self.input_mesh.hide_set(True)
+
+
+class CopyModifiers:
+    def __init__(self, input_mesh):
+        self.input_mesh = input_mesh
+
+    def finish(self, output):
+        if not check_exists(self.input_mesh):
+            return
+        with bpy.context.temp_override(
+            active_object=self.input_mesh,
+            object=self.input_mesh,
+            selected_editable_objects=[output],
+        ):
+            bpy.ops.object.make_links_data(type="MODIFIERS")
 
 
 class Transfer:
@@ -237,8 +293,7 @@ class TransferUVs(Transfer):
             return len(plan.split_faces)
 
         data = target.data
-        if not data.uv_layers:
-            data.uv_layers.new(name="UVMap")
+        activate_uv_layer(data)
 
         coords = loop_uvs(data)
         coords[list(plan.loop_uvs)] = list(plan.loop_uvs.values())
@@ -326,11 +381,21 @@ class IslandUVs(TransferUVs):
     repack_input = False
     allows_missing_pieces = False
 
-    def __init__(self, input_mesh, faces, bbox, area, *, mirrored=False):
+    def __init__(
+        self,
+        input_mesh,
+        faces,
+        bbox,
+        area,
+        *,
+        original_face_of_triangle,
+        mirrored=False,
+    ):
         super().__init__(input_mesh)
         self.faces = faces
         self.bbox = bbox
         self.area = area
+        self.original_face_of_triangle = original_face_of_triangle
         self.mirrored = mirrored
         self.orig_vert = []
         self.loop_base = {}
@@ -366,6 +431,7 @@ class IslandUVs(TransferUVs):
             "input_corners": numpy.array(corners, dtype=numpy.int64),
             "input_totals": numpy.array(self.loop_counts, dtype=numpy.int64),
             **output_mesh_data(output),
+            "original_face_of_output_face": self.original_face_of_triangle,
         }
 
     def _fit(self, plan):
@@ -436,8 +502,15 @@ class IslandUVs(TransferUVs):
 
 
 class AreaUVs(IslandUVs):
-    def __init__(self, input_mesh, faces, pins, *, mirrored):
-        super().__init__(input_mesh, faces, None, None, mirrored=mirrored)
+    def __init__(self, input_mesh, faces, pins, *, original_face_of_triangle, mirrored):
+        super().__init__(
+            input_mesh,
+            faces,
+            None,
+            None,
+            original_face_of_triangle=original_face_of_triangle,
+            mirrored=mirrored,
+        )
         self.pins = pins
 
     def _fit(self, plan):

@@ -1,5 +1,7 @@
 ![Banner](docs/img/readme/banner.jpg)
 
+Try it in your browser at [uvgami.com](https://uvgami.com)!
+
 ![UVgami](docs/img/readme/demo.gif)
 
 ## Quickstart
@@ -25,12 +27,13 @@ There are [three](#engines) supported engines.
 
 ## Engines
 
-UVgami has three unwrapping engines, see the [docs](https://uvgami.com/docs/) for more info:
+UVgami has three unwrapping engines, see the [docs](https://uvgami.com/docs/blender/#engines) for more info:
 
 - OptCuts (CPU): [OptCuts](https://github.com/liminchen/OptCuts) by Minchen Li et al. ([paper](https://www.cs.ubc.ca/labs/imager/tr/2018/OptCuts/))
 - xatlas (CPU): [xatlas](https://github.com/jpcy/xatlas) by Jonathan Young
 - PartUV (GPU): [PartUV](https://github.com/EricWang12/PartUV) by Zhaoning Wang et al. ([paper](https://arxiv.org/abs/2511.16659)). PartUV AI segmentation can't be used commercially (NVIDIA license)
 
-## Funding
+## License
 
+The UVgami add-on is GPL-3.0. The engine binaries provided as downloads are under the [UVgami Engine License](https://uvgami.com/engine/LICENSE.txt) and are free to use, including commercially, when you unwrap with the add-on.
 Support the [original author](https://github.com/danielboxer/UVgami) of the addon.

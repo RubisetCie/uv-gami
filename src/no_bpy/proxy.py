@@ -1,3 +1,5 @@
+from collections import namedtuple
+
 import numpy
 
 from .engine_run import (
@@ -38,12 +40,16 @@ def dense_subset(dense, faces):
     return subset, used
 
 
-def start_proxy_transfer(command, workdir, dense, proxy):
+TransferMirror = namedtuple("TransferMirror", "partners dropped")
+
+
+def start_proxy_transfer(command, workdir, dense, proxy, *, border_edges, mirror):
     positions, normals = dense_in_proxy_space(dense, proxy)
     corners = numpy.asarray(dense["corners"], dtype=INTEGER)
     proxy_positions = numpy.asarray(proxy["positions"], dtype=FLOAT).reshape(-1, 3)
     proxy_sizes, proxy_uvs = face_arrays(proxy["corner_uvs"])
     face_sizes = numpy.asarray(dense["face_sizes"], dtype=INTEGER)
+    border_edges = numpy.asarray(border_edges, dtype=INTEGER).reshape(-1, 2)
     arrays = [
         numpy.array(
             [
@@ -62,7 +68,18 @@ def start_proxy_transfer(command, workdir, dense, proxy):
         proxy_sizes,
         corner_array(proxy["faces"], proxy_sizes),
         proxy_uvs,
+        numpy.array([len(border_edges)], dtype=INTEGER),
+        border_edges,
     ]
+    if mirror is None:
+        arrays.append(numpy.array([0], dtype=INTEGER))
+    else:
+        arrays += [
+            numpy.array([len(positions)], dtype=INTEGER),
+            numpy.asarray(mirror.partners, dtype=INTEGER),
+            numpy.asarray(mirror.dropped, dtype=INTEGER),
+        ]
+    arrays.append(numpy.asarray(proxy["painted_faces"], dtype=INTEGER))
 
     def read(data):
         take = packed_reader(data)

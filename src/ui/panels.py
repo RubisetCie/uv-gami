@@ -1,15 +1,14 @@
 import bpy
 
 from ..engines import ENGINES, active_engine, installed_engines
-from ..ops.auto_preview import draw_auto_preview
-from ..ops.part_overrides import is_editing, selected_part_count
+from ..no_bpy import SURFACE_MODE_CODES
+from ..ops.plan import draw_unwrap_and_plan
+from ..part_overrides import KEEP_ATTRIBUTE, SURFACE_MODE_ATTRIBUTE, face_values
 from ..unwrap.job import Result
 from ..unwrap.logger import logger
 from ..unwrap.manager import manager
-
-# from ..ops.segmentation import draw_segment_edit
 from ..utils.paths import read_manifest
-from ..utils.ui import count_label, draw_active
+from ..utils.ui import draw_active
 from .props import SETTING_ICONS_AND_LABELS, fix_settings, unwrap_settings
 
 
@@ -57,11 +56,6 @@ def draw_queue(box):
     hours, minutes = divmod(minutes, 60)
     clock = f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
     row.label(text=f"UV unwrap in progress {clock}")
-
-    if manager.is_viewer_active:
-        viewer_ui = box.box().row()
-        viewer_ui.alignment = "CENTER"
-        viewer_ui.label(text="Press ESC to exit viewer")
 
     jobs, singles = _jobs_and_singles(active_unwraps)
     rows = (
@@ -236,10 +230,7 @@ class UVGAMI_PT_main(bpy.types.Panel):
             if candidate.is_available():
                 candidate.draw_update_notice(box)
 
-        row = box.row()
-        row.scale_y = 2
-        row.enabled = not manager.is_active
-        row.operator("uvgami.start", icon="UV")
+        draw_unwrap_and_plan(box, engine)
 
         if not manager.in_uv_editor:
             draw_summary(box)
@@ -254,11 +245,6 @@ class UVGAMI_PT_main(bpy.types.Panel):
         _setting_label(row, "priority")
         row.prop(props, "priority", text="")
 
-        if engine.supports_keep_quads:
-            split = box.split(factor=0.7)
-            _setting_label(split, "keep_quads")
-            split.prop(props, "keep_quads")
-
 
 def draw_concurrent(layout, props, engine):
     row = layout.row()
@@ -268,15 +254,9 @@ def draw_concurrent(layout, props, engine):
 
 
 def draw_proxy(layout, props):
-    container = layout.box() if props.use_proxy else layout
-    split = container.split(factor=0.7)
-    _setting_label(split, "use_proxy")
-    split.prop(props, "use_proxy")
-    if not props.use_proxy:
-        return
-    row = container.row()
-    row.label(text="Faces", icon="MESH_DATA")
-    row.prop(props, "proxy_faces")
+    row = layout.row()
+    _setting_label(row, "proxy_mode")
+    row.prop(props, "proxy_mode", text="")
 
 
 def draw_timeout(layout, props):
@@ -299,53 +279,16 @@ class UVGAMI_PT_speed(EnginePanel, bpy.types.Panel):
         props = context.scene.uvgami
 
         engine = active_engine(props.engine)
-        draw_concurrent(box, props, engine)
-
         if engine.supports_proxy:
             draw_proxy(box, props)
 
+        draw_concurrent(box, props, engine)
+
         split = box.split(factor=0.7)
-        split.active = not engine.uses_proxy(props)
         _setting_label(split, "stack_similar")
         split.prop(props, "stack_similar")
 
         draw_timeout(box, props)
-
-
-def draw_part_overrides(layout, context, engine):
-    # props = context.scene.uvgami
-    overrides = context.scene.uvgami_part_overrides
-
-    count = selected_part_count()
-    selection = (
-        f"{count_label(count, 'part')} selected" if count else "Click a part to edit it"
-    )
-    row = layout.row()
-    row.scale_y = 1.5
-    row.operator("uvgami.exit_part_overrides", icon="PANEL_CLOSE")
-    layout.label(text=selection, icon="MOD_EXPLODE")
-
-    column = layout.column()
-    column.enabled = count > 0
-
-    split = column.split(factor=0.7)
-    split.label(icon="PINNED", text="Keep UVs")
-    split.prop(overrides, "keeps_uvs", text="")
-
-    settings = column.column()
-    settings.active = not overrides.keeps_uvs
-    if engine.supports_hard_surface:
-        row = settings.row()
-        row.label(icon="MOD_BEVEL", text="Mode")
-        row.prop(overrides, "surface_mode", expand=True)
-    # priority = settings.column(align=True)
-    # priority.label(icon="SOLO_OFF", text="Priority")
-    # priority.row(align=True).prop(overrides, "priority", expand=True)
-    # row = settings.row()
-    # # the scale is applied after Average Islands Scale
-    # row.active = props.fix_scale
-    # row.label(icon="FULLSCREEN_ENTER", text="UV Scale")
-    # row.prop(overrides, "uv_scale", text="")
 
 
 class UVGAMI_PT_weights(bpy.types.Panel):
@@ -360,7 +303,7 @@ class UVGAMI_PT_weights(bpy.types.Panel):
     @classmethod
     def poll(cls, context):
         engine = active_engine(context.scene.uvgami.engine)
-        return engine is not None and engine.supports_guided
+        return engine is not None and engine.supports_weights
 
     def draw_header(self, context):
         self.layout.prop(context.scene.uvgami, "use_weights")
@@ -384,6 +327,8 @@ class UVGAMI_PT_weights(bpy.types.Panel):
         row.operator("uvgami.clear_draw", icon="TRASH")
         row.operator("uvgami.exit_draw", icon="PANEL_CLOSE")
 
+        if active_engine(props.engine).supports_painted_islands:
+            return
         row = box.row()
         # weight_value only sets optcuts' -s seam avoidance flag
         row.active = props.avoid_seams
@@ -399,6 +344,20 @@ class UVGAMI_PT_weights(bpy.types.Panel):
         # row.operator("uvgami.seed_restrictions", text="From View").mode = "VIEW"
         # row.operator("uvgami.seed_restrictions", text="Crevices").mode = "CREVICES"
         # row.operator("uvgami.seed_restrictions", text="Both").mode = "BOTH"
+
+
+def _no_organic_parts(context, engine, props):
+    if engine.unset_surface_mode(props) != "HARD":
+        return False
+    organic = SURFACE_MODE_CODES["ORGANIC"]
+    for obj in context.selected_objects:
+        if obj.type != "MESH":
+            continue
+        modes = face_values(obj.data, SURFACE_MODE_ATTRIBUTE)
+        kept = face_values(obj.data, KEEP_ATTRIBUTE) != 0
+        if ((modes == organic) & ~kept).any():
+            return False
+    return True
 
 
 class UVGAMI_PT_advanced(EnginePanel, bpy.types.Panel):
@@ -421,17 +380,26 @@ class UVGAMI_PT_advanced(EnginePanel, bpy.types.Panel):
             _setting_label(split, "import_uvs")
             split.prop(props, "import_uvs")
 
+        if engine.supports_keep_quads:
+            split = box.split(factor=0.7)
+            _setting_label(split, "keep_quads")
+            split.prop(props, "keep_quads")
+
         split = box.split(factor=0.7)
         _setting_label(split, "transfer_uvs")
         split.prop(props, "transfer_uvs")
 
-        if engine.supports_regions:
+        if engine.supports_material_seams:
             split = box.split(factor=0.7)
-            split.active = not engine.uses_import_uvs(props)
+            _setting_label(split, "material_seams")
+            split.prop(props, "material_seams")
+
+        if engine.supports_regions:
+            no_organic_parts = _no_organic_parts(context, engine, props)
+            split = box.split(factor=0.7)
+            split.active = not engine.uses_import_uvs(props) and not no_organic_parts
             _setting_label(split, "split_regions")
             split.prop(props, "split_regions")
-        # if engine.splits_regions(props):
-        #     draw_segment_edit(box, context)
 
         if engine.supports_symmetry:
             split = box.split(factor=0.7)
@@ -446,14 +414,6 @@ class UVGAMI_PT_advanced(EnginePanel, bpy.types.Panel):
             # weld = box.row()
             # weld.active = engine.uses_symmetry(props) and engine.supports_plane_glue
             # weld.prop(props, "sym_weld")
-        draw_auto_preview(box)
-
-        if is_editing() and context.mode == "EDIT_MESH":
-            draw_part_overrides(box.box(), context, engine)
-        else:
-            row = box.row()
-            row.scale_y = 1.5
-            row.operator("uvgami.edit_part_overrides", icon="EDITMODE_HLT")
 
 
 class UVGAMI_PT_grid(EnginePanel, bpy.types.Panel):
@@ -603,6 +563,12 @@ class UVGAMI_PT_misc(EnginePanel, bpy.types.Panel):
         row = box.row()
         row.scale_y = 1.5
         row.operator("uvgami.open_preferences", text="Preferences", icon="PREFERENCES")
+
+        row = box.row()
+        row.scale_y = 1.5
+        row.operator(
+            "wm.url_open", text="Docs", icon="HELP"
+        ).url = "https://uvgami.com/docs/blender/?utm_source=blender-addon"
 
         row = box.row()
         row.scale_y = 1.5

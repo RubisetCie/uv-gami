@@ -1,346 +1,473 @@
-# import bpy
-# import numpy
-# from bpy_extras.view3d_utils import region_2d_to_origin_3d, region_2d_to_vector_3d
-# from mathutils.bvhtree import BVHTree
+import math
+from collections import namedtuple
 
-# from ..engines import active_engine
-# from ..engines.bundled import SEGMENT_ENGINE
-# from ..unwrap.manager import manager
-# from ..no_bpy.segmentation import (
-#     FlattenError,
-#     border_edges,
-#     edge_face_pairs,
-#     merge_region,
-# )
-# from ..no_bpy.worker import WorkerError
-# from ..segmentation import (
-#     REGION_ATTRIBUTE,
-#     clear_region_labels,
-#     region_labels,
-#     segment_work,
-#     split_loop_work,
-#     split_region_work,
-#     write_region_labels,
-# )
-# from ..utils.mesh import (
-#     check_exists,
-#     loop_vertices_and_face_sizes,
-#     face_vertices,
-#     validate_obj,
-#     vertex_position_array,
-# )
-# from ..utils.paths import get_preferences
-# from ..utils.ui import tag_redraw
-# from .auto_preview import (
-#     BORDER_COLOR,
-#     Preview,
-#     Shape,
-#     lifted_lines,
-#     lifted_triangles,
-#     show_preview,
-# )
+import numpy
+from bpy_extras.view3d_utils import location_3d_to_region_2d
+from mathutils import Vector
 
-# REGION_COLORS = (
-#     (0.25, 0.75, 0.35, 0.45),
-#     (0.95, 0.55, 0.15, 0.45),
-#     (0.25, 0.55, 0.95, 0.45),
-#     (0.85, 0.3, 0.6, 0.45),
-#     (0.9, 0.85, 0.2, 0.45),
-#     (0.3, 0.85, 0.85, 0.45),
-#     (0.6, 0.4, 0.9, 0.45),
-#     (0.7, 0.7, 0.7, 0.45),
-# )
-# HINTS = (
-#     "Click: split off the piece under the cursor    Ctrl Click: grow the last piece"
-#     "    Alt Click: shrink it    Shift Click: merge into neighbor"
-#     "    Ctrl Shift Click: split along the edge loop under the cursor    Esc: finish"
-# )
-# STEP_LIMIT_MESSAGES = {
-#     "up": "the piece around the click is already the widest",
-#     "down": "the piece around the click is already the narrowest",
-# }
-# TIMER_SECONDS = 0.1
+from ..no_bpy.edge_loops import EdgeLoops, LoopRegion, drawn_loops, loop_side
+from ..no_bpy.mesh import (
+    faces_from_arrays,
+    next_corners_in_face,
+    undirected_edge_keys,
+)
+from ..no_bpy.segmentation import (
+    edge_face_pairs,
+    joined_labels,
+    nested_fine_labels,
+    on_pairs_with_edges,
+    pair_borders,
+    pair_edges,
+    pairs_between_regions,
+)
+from ..no_bpy.symmetry import face_partners, region_partners
+from ..segmentation import stored_loop_edges, write_regions
+from ..utils.mesh import (
+    edge_vertex_pairs,
+    loop_vertices_and_face_sizes,
+    vertex_position_array,
+)
+from .plan_drawing import (
+    BORDER_COLOR,
+    HOVER_COLOR,
+    LINE_NUDGE,
+    LINE_WIDTH,
+    Shape,
+    shape_batch,
+)
 
-# _session = None
+OFF_BORDER_COLOR = (0.35, 0.35, 0.35, 0.45)
+BORDER_PICK_PIXELS = 30
+
+LoopCandidate = namedtuple("LoopCandidate", "relabeled_faces vertices edges shape")
+NO_LOOPS = ()
+DrawnLoops = namedtuple("DrawnLoops", "edges loop_of_edge loops shape")
+NearestDrawnLoop = namedtuple("NearestDrawnLoop", "index closest")
+RegionState = namedtuple("RegionState", "fine on loop_edges")
 
 
-# class EditSession:
-#     def __init__(self, obj, segment_command):
-#         self.obj = obj
-#         self.segment_command = segment_command
-#         mesh = obj.data
-#         self.positions = vertex_position_array(mesh)
-#         self.corners, self.totals = loop_vertices_and_face_sizes(mesh)
-#         self.face_starts = numpy.cumsum(self.totals) - self.totals
-#         self.face_pairs = edge_face_pairs(self.positions, self.corners, self.totals)
-#         self.bvh = BVHTree.FromPolygons(self.positions.tolist(), face_vertices(mesh))
-#         self.labels = region_labels(mesh)
-#         self.worker = None
-#         # called with the worker's result
-#         self.finish = None
-#         self.state = ""
-#         # (labels before, seed face, piece) of the last split
-#         self.last_split = None
-
-#     def start(self, worker, finish, state):
-#         self.worker = worker
-#         self.finish = finish
-#         self.state = state
-
-#     def split(self, before, seed, piece, step):
-#         self.start(
-#             split_region_work(
-#                 self.obj.data, self.segment_command, before, seed, piece, step
-#             ),
-#             lambda result: self._finish_split(result, before, seed, piece, step),
-#             "Splitting...",
-#         )
-
-#     # a step that finds no other piece comes back with the piece it started from
-#     def _finish_split(self, result, before, seed, piece, step):
-#         if step is not None and result.piece == piece:
-#             raise FlattenError(STEP_LIMIT_MESSAGES[step])
-#         self.set_labels(result.labels)
-#         self.last_split = (before, seed, result.piece)
-
-#     def split_loop(self, face, corner):
-#         self.start(
-#             split_loop_work(
-#                 self.obj.data, self.segment_command, self.labels, face, corner
-#             ),
-#             self._finish_loop_split,
-#             "Splitting...",
-#         )
-
-#     def _finish_loop_split(self, labels):
-#         self.set_labels(labels)
-#         self.last_split = None
-
-#     # the face under the cursor and the hit point on it in mesh coordinates, None off the mesh
-#     def hit_under(self, region, event):
-#         x, y = event.mouse_region_x, event.mouse_region_y
-#         if not (0 <= x < region.width and 0 <= y < region.height):
-#             return None
-#         view = region.data
-#         to_local = self.obj.matrix_world.inverted()
-#         origin = to_local @ region_2d_to_origin_3d(region, view, (x, y))
-#         direction = to_local.to_3x3() @ region_2d_to_vector_3d(region, view, (x, y))
-#         location, _, face, _ = self.bvh.ray_cast(origin, direction)
-#         if face is None:
-#             return None
-#         return face, numpy.array(location)
-
-#     # the corner whose edge to the next corner passes closest to the point
-#     def nearest_corner(self, face, point):
-#         start = self.face_starts[face]
-#         corners = self.corners[start : start + self.totals[face]]
-#         starts = self.positions[corners]
-#         directions = self.positions[numpy.roll(corners, -1)] - starts
-#         along = ((point - starts) * directions).sum(axis=1)
-#         along = numpy.clip(along / (directions**2).sum(axis=1), 0, 1)
-#         closest = starts + along[:, None] * directions
-#         return int(numpy.argmin(numpy.linalg.norm(closest - point, axis=1)))
-
-#     def set_labels(self, labels):
-#         self.labels = labels
-#         write_region_labels(self.obj.data, labels)
-#         self.draw()
-
-#     def draw(self):
-#         matrix = numpy.array(self.obj.matrix_world)
-#         rotation_scale, offset = matrix[:3, :3], matrix[:3, 3]
-#         corners, triangle_faces = lifted_triangles(self.obj.data, self.positions)
-#         corners = corners @ rotation_scale.T + offset
-#         triangle_labels = self.labels[triangle_faces]
-#         regions = numpy.unique(self.labels[self.labels > 0])
-#         shapes = []
-#         for region in regions:
-#             shown = corners[triangle_labels == region].reshape(-1, 3)
-#             color = REGION_COLORS[(region - 1) % len(REGION_COLORS)]
-#             shapes.append(Shape("TRIS", shown, None, color))
-#         edges = numpy.array(
-#             border_edges(self.face_pairs, self.labels), dtype=numpy.int64
-#         )
-#         if len(edges):
-#             lines = lifted_lines(self.obj.data, self.positions, edges)
-#             lines = lines @ rotation_scale.T + offset
-#             shapes.append(Shape("LINES", lines, None, BORDER_COLOR))
-#         summary = f"{self.obj.name}: {len(regions)} regions, edited by hand"
-#         show_preview(Preview(shapes, summary))
-
-#     def close(self):
-#         if self.worker is not None:
-#             self.worker.close()
-#             self.worker = None
+def closest_points_on_segments(starts, ends, point):
+    directions = ends - starts
+    along = ((point - starts) * directions).sum(axis=1)
+    along = numpy.clip(along / (directions**2).sum(axis=1), 0, 1)
+    return starts + along[:, None] * directions
 
 
-# def stop_segment_edit():
-#     global _session
-#     if _session is not None:
-#         _session.close()
-#         _session = None
+class RegionEditor:
+    def __init__(self, obj, segments, partners, *, painted):
+        mesh = obj.data
+        self.obj = obj
+        self.positions = vertex_position_array(mesh)
+        corners, totals = loop_vertices_and_face_sizes(mesh)
+        self.face_corners = faces_from_arrays(corners, totals)
+        self.face_of_vertex = numpy.full(len(self.positions), -1, dtype=numpy.int64)
+        self.face_of_vertex[corners] = numpy.repeat(numpy.arange(len(totals)), totals)
+        self.vertex_partners = numpy.full(len(self.positions), -1, dtype=numpy.int64)
+        self.vertex_partners[list(partners)] = list(partners.values())
+        self.face_partners = face_partners(corners, totals, self.vertex_partners)
+        self.face_pairs = edge_face_pairs(corners, totals)
+        self.painted = painted
+        edge_keys = undirected_edge_keys(corners, corners[next_corners_in_face(totals)])
+        painted_corners = numpy.repeat(painted, totals)
+        self.unpainted_edge_keys = numpy.setdiff1d(
+            edge_keys[~painted_corners], edge_keys[painted_corners]
+        )
+        self.edge_loops = EdgeLoops(self.positions, corners, totals)
+        self.loop_edges = set()
+        if segments.hand_edited:
+            self.loop_edges = set(map(tuple, stored_loop_edges(mesh).tolist()))
+        edge_keys = undirected_edge_keys(*edge_vertex_pairs(mesh).T)
+        self.edge_order = numpy.argsort(edge_keys)
+        self.sorted_edge_keys = edge_keys[self.edge_order]
 
+        matrix = numpy.array(obj.matrix_world)
+        self.rotation_scale, self.offset = matrix[:3, :3], matrix[:3, 3]
+        self.hidden_regions = set()
+        self.loop_regions = {}
+        self.drawn_loops = {}
+        self.drawn_loop_batches = {}
+        self._set_fine(nested_fine_labels(segments.labels, segments.fine_labels))
+        if segments.hand_edited:
+            self.on = on_pairs_with_edges(self.borders, segments.border_edges)
+        else:
+            self.on = pairs_between_regions(self.borders, segments.labels, self.fine)
+        self.hovered = None
+        self.hovered_mirror = None
+        self.hovered_loop_key = None
+        self.hovered_loops = NO_LOOPS
+        self.hovered_part = None
+        self._join_parts()
 
-# class UVGAMI_OT_edit_regions(bpy.types.Operator):
-#     bl_idname = "uvgami.edit_regions"
-#     bl_label = "Edit Regions"
-#     bl_description = (
-#         "Change the regions of the active mesh by hand. Click to split off the piece"
-#         " under the cursor, Ctrl click to grow it, Alt click to shrink it, Shift click"
-#         " to merge a region into its neighbor, Ctrl Shift click to split along the"
-#         " edge loop under the cursor"
-#     )
-#     bl_options = {"REGISTER", "UNDO"}
+    def _world(self, points):
+        return points @ self.rotation_scale.T + self.offset
 
-#     @classmethod
-#     def poll(cls, context):
-#         return (
-#             _session is None
-#             and not manager.is_active
-#             and context.mode == "OBJECT"
-#             and context.active_object is not None
-#             and context.active_object.type == "MESH"
-#         )
+    def _away_from_paint(self, edges):
+        # paint outlines are always seams and borders_outside_paint drops borders inside paint
+        keys = undirected_edge_keys(edges[:, 0], edges[:, 1])
+        return numpy.isin(keys, self.unpainted_edge_keys)
 
-#     def invoke(self, context, event):
-#         global _session
-#         obj = context.active_object
-#         if not validate_obj(self, obj, report=True):
-#             return {"CANCELLED"}
-#         if context.area is None or context.area.type != "VIEW_3D":
-#             self.report({"ERROR"}, "Run Edit Regions from the 3D Viewport")
-#             return {"CANCELLED"}
-#         segment_path, error = SEGMENT_ENGINE.validate(get_preferences())
-#         if error is not None:
-#             self.report({"ERROR"}, f"Split Into Regions: {error}")
-#             return {"CANCELLED"}
+    def _line_shape(self, edges, color, width):
+        positions = self._world(self.positions[edges.ravel()])
+        return Shape("LINES", positions, None, color, LINE_NUDGE, width)
 
-#         _session = EditSession(obj, SEGMENT_ENGINE.command_prefix(segment_path))
-#         if _session.labels.any():
-#             _session.draw()
-#         else:
-#             props = context.scene.uvgami
-#             unset_mode = active_engine(props.engine).unset_surface_mode(props)
-#             _session.start(
-#                 segment_work(obj.data, _session.segment_command, unset_mode),
-#                 lambda regions: _session.set_labels(regions.labels),
-#                 "Segmenting...",
-#             )
-#         self.timer = context.window_manager.event_timer_add(
-#             TIMER_SECONDS, window=context.window
-#         )
-#         context.window_manager.modal_handler_add(self)
-#         self._show_state(context)
-#         return {"RUNNING_MODAL"}
+    def _set_fine(self, fine):
+        self.fine = fine
+        self.region_partners = region_partners(fine, self.face_partners)
+        self.borders = pair_borders(self.face_pairs, fine)
+        self.pairs_of_region = {}
+        for pair in self.borders:
+            for region in pair:
+                self.pairs_of_region.setdefault(region, []).append(pair)
+        self.drawn_borders = {}
+        for pair, edges in self.borders.items():
+            drawn = edges[self._away_from_paint(edges)]
+            if len(drawn):
+                self.drawn_borders[pair] = drawn
+        self.border_shapes = {
+            pair: self._line_shape(edges, OFF_BORDER_COLOR, LINE_WIDTH)
+            for pair, edges in self.drawn_borders.items()
+        }
+        # gpu batches are made inside the draw handler, where the gpu context is
+        self.border_batches = {}
 
-#     def modal(self, context, event):
-#         session = _session
-#         if session is None or not check_exists(session.obj):
-#             return self._end(context, {"CANCELLED"})
-#         if event.type == "TIMER":
-#             self._poll_worker(context, session)
-#             return {"PASS_THROUGH"}
-#         if event.type in ("ESC", "RET") and event.value == "PRESS":
-#             return self._end(context, {"FINISHED"})
-#         if event.type != "LEFTMOUSE" or event.value != "PRESS":
-#             return {"PASS_THROUGH"}
-#         if session.worker is not None:
-#             return {"RUNNING_MODAL"}
-#         splits_along_loop = event.ctrl and event.shift
-#         if (event.ctrl or event.alt) and not splits_along_loop:
-#             if session.last_split is None:
-#                 self.report(
-#                     {"WARNING"},
-#                     "Click a region first, then Ctrl click grows that piece"
-#                     " and Alt click shrinks it",
-#                 )
-#                 return {"RUNNING_MODAL"}
-#             before, seed, piece = session.last_split
-#             session.split(before, seed, piece, "up" if event.ctrl else "down")
-#             self._show_state(context)
-#             return {"RUNNING_MODAL"}
-#         hit = session.hit_under(context.region, event)
-#         if hit is None:
-#             return {"PASS_THROUGH"}
-#         face, location = hit
-#         region = int(session.labels[face])
-#         if region == 0:
-#             self.report({"WARNING"}, "That face is outside the regions")
-#             return {"RUNNING_MODAL"}
-#         if splits_along_loop:
-#             session.split_loop(face, session.nearest_corner(face, location))
-#             self._show_state(context)
-#             return {"RUNNING_MODAL"}
-#         if event.shift:
-#             try:
-#                 session.set_labels(
-#                     merge_region(session.labels, session.face_pairs, region)
-#                 )
-#             except FlattenError as error:
-#                 self.report({"WARNING"}, str(error))
-#             session.last_split = None
-#             return {"RUNNING_MODAL"}
-#         session.split(session.labels, face, None, None)
-#         self._show_state(context)
-#         return {"RUNNING_MODAL"}
+    def _forget_regions(self, regions):
+        regions = set(regions)
+        for cache in (self.loop_regions, self.drawn_loops, self.drawn_loop_batches):
+            for part_regions in [key for key in cache if regions.intersection(key)]:
+                del cache[part_regions]
 
-#     def _poll_worker(self, context, session):
-#         if session.worker is None or not session.worker.done():
-#             return
-#         worker, session.worker = session.worker, None
-#         session.state = ""
-#         try:
-#             session.finish(worker.result())
-#         except (FlattenError, WorkerError) as error:
-#             self.report({"WARNING"}, str(error))
-#         self._show_state(context)
+    def _join_parts(self):
+        self.joined, self.part_count = joined_labels(self.fine, self.borders, self.on)
+        part_of_region = numpy.zeros(int(self.fine.max()) + 1, dtype=numpy.int64)
+        part_of_region[self.fine] = self.joined
+        self.regions_of_part = [()] + [
+            tuple(numpy.flatnonzero(part_of_region == part).tolist())
+            for part in range(1, self.part_count + 1)
+        ]
+        self.parts_of_part = {part: set() for part in range(1, self.part_count + 1)}
+        for low, high in self.on:
+            first, second = int(part_of_region[low]), int(part_of_region[high])
+            if first != second:
+                self.parts_of_part[first].add(second)
+                self.parts_of_part[second].add(first)
+        current = set(self.regions_of_part)
+        for cache in (self.loop_regions, self.drawn_loops, self.drawn_loop_batches):
+            for part_regions in [key for key in cache if key not in current]:
+                del cache[part_regions]
+        # mirrored candidates go stale when a toggle changes the mirror's part
+        self.loop_candidates = {}
+        self.loop_batches = {}
 
-#     def _show_state(self, context):
-#         state = _session.state if _session is not None else ""
-#         context.workspace.status_text_set(f"{state}    {HINTS}".strip())
+    def hide_regions(self, hidden_faces):
+        self.hidden_regions = set(numpy.unique(self.fine[hidden_faces]).tolist())
+        self.hidden_regions.discard(0)
 
-#     def _end(self, context, outcome):
-#         context.window_manager.event_timer_remove(self.timer)
-#         context.workspace.status_text_set(None)
-#         stop_segment_edit()
-#         tag_redraw()
-#         return outcome
+    def edits_face(self, face):
+        region = int(self.fine[face])
+        return (
+            region != 0 and region not in self.hidden_regions and not self.painted[face]
+        )
 
+    def state(self):
+        return RegionState(self.fine, frozenset(self.on), frozenset(self.loop_edges))
 
-# class UVGAMI_OT_reset_regions(bpy.types.Operator):
-#     bl_idname = "uvgami.reset_regions"
-#     bl_label = "Reset Regions"
-#     bl_description = "Forget the hand edited regions, the engine picks them again"
-#     bl_options = {"REGISTER", "UNDO"}
+    def restore(self, state):
+        for cache in (self.loop_regions, self.drawn_loops, self.drawn_loop_batches):
+            cache.clear()
+        self._set_fine(state.fine)
+        self.on = set(state.on)
+        self.loop_edges = set(state.loop_edges)
+        self._changed()
 
-#     @classmethod
-#     def poll(cls, context):
-#         obj = context.active_object
-#         return (
-#             _session is None
-#             and context.mode == "OBJECT"
-#             and obj is not None
-#             and obj.type == "MESH"
-#             and REGION_ATTRIBUTE in obj.data.attributes
-#         )
+    def has_hover(self):
+        return self.hovered is not None or bool(self.hovered_loops)
 
-#     def execute(self, context):
-#         clear_region_labels(context.active_object.data)
-#         return {"FINISHED"}
+    def border_near(self, face, point):
+        nearest, nearest_point, nearest_distance = None, None, numpy.inf
+        for pair in self.pairs_of_region.get(int(self.fine[face]), []):
+            if pair not in self.drawn_borders:
+                continue
+            edges = self.drawn_borders[pair]
+            closest = closest_points_on_segments(
+                self.positions[edges[:, 0]], self.positions[edges[:, 1]], point
+            )
+            distances = numpy.linalg.norm(closest - point, axis=1)
+            index = int(distances.argmin())
+            if distances[index] < nearest_distance:
+                nearest, nearest_point = pair, closest[index]
+                nearest_distance = distances[index]
+        return nearest, nearest_point
 
+    def _pixels_apart(self, region, point, other):
+        to_world = self.obj.matrix_world
+        first = location_3d_to_region_2d(region, region.data, to_world @ Vector(point))
+        second = location_3d_to_region_2d(region, region.data, to_world @ Vector(other))
+        if first is None or second is None:
+            return math.inf
+        return (first - second).length
 
-# def draw_segment_edit(layout, context):
-#     if _session is not None:
-#         layout.label(
-#             text="Click: split, Ctrl: grow, Alt: shrink, Shift: merge, Esc: finish"
-#         )
-#         return
-#     row = layout.row(align=True)
-#     row.operator("uvgami.edit_regions", icon="RESTRICT_SELECT_OFF")
-#     obj = context.active_object
-#     if (
-#         obj is not None
-#         and obj.type == "MESH"
-#         and REGION_ATTRIBUTE in obj.data.attributes
-#     ):
-#         row.operator("uvgami.reset_regions", text="", icon="LOOP_BACK")
+    def _edge_near(self, face, point):
+        vertices = numpy.array(self.face_corners[face])
+        following = numpy.roll(vertices, -1)
+        closest = closest_points_on_segments(
+            self.positions[vertices], self.positions[following], point
+        )
+        index = int(numpy.linalg.norm(closest - point, axis=1).argmin())
+        low, high = sorted((int(vertices[index]), int(following[index])))
+        return self.regions_of_part[self.joined[face]], low, high
+
+    def _hover_loop_under(self, face, point):
+        edge = self._edge_near(face, point)
+        if edge not in self.loop_candidates:
+            self.loop_candidates[edge] = self._loops_through(*edge)
+        self.hovered_loop_key = edge
+        self.hovered_loops = self.loop_candidates[edge]
+
+    def hover(self, region, hit):
+        hovered_before, loops_before = self.hovered, self.hovered_loops
+        part_before = self.hovered_part
+        self.hovered, self.hovered_part = None, None
+        self.hovered_loop_key, self.hovered_loops = None, NO_LOOPS
+        if hit is not None and self.edits_face(hit.face):
+            face, point = hit.face, hit.point
+            self.hovered_part = self.regions_of_part[self.joined[face]]
+            drawn = self._drawn_loops(self.hovered_part)
+            pair, closest = self.border_near(face, point)
+            if drawn is not None:
+                nearest = self._nearest_drawn_loop(drawn, pair, closest, point)
+                if nearest is None:
+                    self.hovered = pair
+                elif (
+                    self._pixels_apart(region, point, nearest.closest)
+                    <= BORDER_PICK_PIXELS
+                ):
+                    key = (self.hovered_part, nearest.index)
+                    if key not in self.loop_candidates:
+                        self.loop_candidates[key] = self._loop_and_mirror(
+                            drawn.loops[nearest.index]
+                        )
+                    self.hovered_loop_key = key
+                    self.hovered_loops = self.loop_candidates[key]
+                else:
+                    self._hover_loop_under(face, point)
+            elif pair is not None and (
+                self._pixels_apart(region, point, closest) <= BORDER_PICK_PIXELS
+            ):
+                self.hovered = pair
+            else:
+                self._hover_loop_under(face, point)
+        self.hovered_mirror = None
+        if self.hovered is not None:
+            self.hovered_mirror = self._mirrored_border(self.hovered)
+        return (
+            self.hovered != hovered_before
+            or self.hovered_loops is not loops_before
+            or self.hovered_part != part_before
+        )
+
+    def _drawn_loops(self, part_regions):
+        if part_regions in self.drawn_loops:
+            return self.drawn_loops[part_regions]
+        loops = drawn_loops(self.edge_loops, self._loop_region(part_regions))
+        drawn = None
+        if loops:
+            edges = numpy.concatenate(
+                [numpy.stack([loop, numpy.roll(loop, -1)], axis=1) for loop in loops]
+            )
+            loop_of_edge = numpy.repeat(
+                numpy.arange(len(loops)), [len(loop) for loop in loops]
+            )
+            away = self._away_from_paint(edges)
+            edges, loop_of_edge = edges[away], loop_of_edge[away]
+        if loops and len(edges):
+            shape = self._line_shape(edges, OFF_BORDER_COLOR, LINE_WIDTH / 2)
+            drawn = DrawnLoops(edges, loop_of_edge, loops, shape)
+        self.drawn_loops[part_regions] = drawn
+        return drawn
+
+    def _nearest_drawn_loop(self, drawn, pair, closest, point):
+        on_loops = closest_points_on_segments(
+            self.positions[drawn.edges[:, 0]], self.positions[drawn.edges[:, 1]], point
+        )
+        distances = numpy.linalg.norm(on_loops - point, axis=1)
+        index = int(distances.argmin())
+        if pair is not None and numpy.linalg.norm(closest - point) <= distances[index]:
+            return None
+        return NearestDrawnLoop(int(drawn.loop_of_edge[index]), on_loops[index])
+
+    def _mirrored_border(self, pair):
+        low, high = (self.region_partners.get(region) for region in pair)
+        if low is None or high is None:
+            return None
+        mirrored = (min(low, high), max(low, high))
+        if mirrored == pair or mirrored not in self.borders:
+            return None
+        return mirrored
+
+    def _loop_region(self, part_regions):
+        if part_regions not in self.loop_regions:
+            self.loop_regions[part_regions] = LoopRegion(
+                self.edge_loops, numpy.isin(self.fine, part_regions), self.face_pairs
+            )
+        return self.loop_regions[part_regions]
+
+    def _loops_through(self, part_regions, tail, head):
+        loop = self.edge_loops.find_loop(self._loop_region(part_regions), tail, head)
+        if loop is None:
+            return NO_LOOPS
+        return self._loop_and_mirror(loop)
+
+    def _loop_and_mirror(self, loop):
+        candidate = self._loop_candidate(loop)
+        if candidate is None:
+            return NO_LOOPS
+        mirrored = self._mirrored_loop(loop)
+        if mirrored is None:
+            return (candidate,)
+        mirror_candidate = self._loop_candidate(mirrored)
+        if mirror_candidate is None:
+            return (candidate,)
+        return (candidate, mirror_candidate)
+
+    def _mirrored_loop(self, loop):
+        mirrored = self.vertex_partners[loop]
+        if (mirrored < 0).any() or set(mirrored.tolist()) == set(loop):
+            return None
+        keys = undirected_edge_keys(mirrored, numpy.roll(mirrored, -1))
+        if not numpy.isin(keys, self.sorted_edge_keys).all():
+            return None
+        return mirrored.tolist()
+
+    def _loop_candidate(self, loop):
+        part = self.joined[self.face_of_vertex[loop[0]]]
+        loop_region = self._loop_region(self.regions_of_part[part])
+        if not all(loop_region.interior[vertex] for vertex in loop):
+            return None
+        side = loop_side(loop_region, loop)
+        if side is None:
+            return None
+        edges = numpy.stack([loop, numpy.roll(loop, -1)], axis=1)
+        drawn = edges[self._away_from_paint(edges)]
+        if len(drawn) == 0:
+            return None
+        shape = self._line_shape(drawn, HOVER_COLOR, LINE_WIDTH / 2)
+        return LoopCandidate(side, loop, numpy.sort(edges, axis=1), shape)
+
+    def add_loops(self, candidates):
+        for hovered in candidates:
+            candidate = self._loop_candidate(hovered.vertices)
+            if candidate is not None:
+                self._split_along(candidate)
+        self._changed()
+
+    def _split_along(self, candidate):
+        on_edges = pair_edges(self.borders, self.on) + candidate.edges.tolist()
+        fine = self.fine.copy()
+        far_side = numpy.zeros(len(fine), dtype=bool)
+        far_side[candidate.relabeled_faces] = True
+        split_regions = numpy.intersect1d(fine[far_side], fine[~far_side])
+        new_labels = numpy.arange(len(split_regions)) + int(fine.max()) + 1
+        relabeled = far_side & numpy.isin(fine, split_regions)
+        fine[relabeled] = new_labels[numpy.searchsorted(split_regions, fine[relabeled])]
+        self.loop_edges.update(map(tuple, candidate.edges.tolist()))
+        self._forget_regions([*split_regions.tolist(), *new_labels.tolist()])
+        self._set_fine(fine)
+        self.on = on_pairs_with_edges(self.borders, on_edges)
+        self._join_parts()
+
+    def _is_loop_border(self, pair):
+        return set(map(tuple, self.borders[pair].tolist())) <= self.loop_edges
+
+    def _whole_loop(self, pair):
+        loop_pairs = {other for other in self.borders if self._is_loop_border(other)}
+        whole = {pair}
+        vertices = set(self.borders[pair].ravel().tolist())
+        while True:
+            touching = {
+                other
+                for other in loop_pairs - whole
+                if not vertices.isdisjoint(self.borders[other].ravel().tolist())
+            }
+            if not touching:
+                return whole
+            whole |= touching
+            for other in touching:
+                vertices.update(self.borders[other].ravel().tolist())
+
+    def toggle(self, pair):
+        pairs = {pair}
+        mirrored = self._mirrored_border(pair)
+        same_kind = mirrored is not None and (
+            self._is_loop_border(mirrored) == self._is_loop_border(pair)
+        )
+        if same_kind:
+            pairs.add(mirrored)
+        if self._is_loop_border(pair):
+            self._remove_loops(sorted(set().union(*map(self._whole_loop, pairs))))
+        elif pair in self.on:
+            self.on -= pairs
+        else:
+            self.on |= pairs
+        self._changed()
+
+    def _remove_loops(self, pairs):
+        on_edges = pair_edges(self.borders, self.on - set(pairs))
+        fine = self.fine
+        for low, high in pairs:
+            self.loop_edges -= set(map(tuple, self.borders[(low, high)].tolist()))
+            fine = numpy.where(fine == high, low, fine)
+        self._forget_regions(region for pair in pairs for region in pair)
+        self._set_fine(fine)
+        self.on = on_pairs_with_edges(self.borders, on_edges)
+
+    def _changed(self):
+        self.hovered = None
+        self.hovered_mirror = None
+        self.hovered_loop_key = None
+        self.hovered_loops = NO_LOOPS
+        self.hovered_part = None
+        self._join_parts()
+        self.write()
+
+    def _edge_flags(self, edges):
+        flags = numpy.zeros(len(self.edge_order), dtype=bool)
+        if edges:
+            keys = undirected_edge_keys(*numpy.array(edges).T)
+            flags[self.edge_order[numpy.searchsorted(self.sorted_edge_keys, keys)]] = (
+                True
+            )
+        return flags
+
+    def write(self):
+        write_regions(
+            self.obj.data,
+            self.fine,
+            self._edge_flags(pair_edges(self.borders, self.on)),
+            self._edge_flags(sorted(self.loop_edges)),
+        )
+
+    def draw_items(self):
+        items = []
+        for pair, shape in self.border_shapes.items():
+            if pair[0] in self.hidden_regions:
+                continue
+            if pair in (self.hovered, self.hovered_mirror):
+                color = HOVER_COLOR
+            elif pair in self.on:
+                color = BORDER_COLOR
+            else:
+                color = OFF_BORDER_COLOR
+            if pair not in self.border_batches:
+                self.border_batches[pair] = shape_batch(shape)
+            items.append((shape._replace(color=color), self.border_batches[pair]))
+        drawn = self.drawn_loops.get(self.hovered_part)
+        if drawn is not None:
+            if self.hovered_part not in self.drawn_loop_batches:
+                self.drawn_loop_batches[self.hovered_part] = shape_batch(drawn.shape)
+            items.append((drawn.shape, self.drawn_loop_batches[self.hovered_part]))
+        for index, loop in enumerate(self.hovered_loops):
+            key = (self.hovered_loop_key, index)
+            if key not in self.loop_batches:
+                self.loop_batches[key] = shape_batch(loop.shape)
+            items.append((loop.shape, self.loop_batches[key]))
+        return items

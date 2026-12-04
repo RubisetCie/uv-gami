@@ -8,7 +8,7 @@ from ..unwrap.viewer import (
     stop_viewer_draw,
 )
 from ..utils.mesh import check_exists
-from ..utils.ui import tag_redraw
+from ..utils.ui import draw_status_hints, tag_redraw
 from .stop import group_targets, piece_target
 
 VIEWER_WORKSPACE = "UVgami Viewer"
@@ -46,6 +46,17 @@ def _schedule_workspace_trim(window):
 
     # workspace switches take effect on the next main loop tick
     bpy.app.timers.register(tick, first_interval=0.0)
+
+
+def _draw_viewer_status(header, context):
+    draw_status_hints(
+        header.layout,
+        [
+            ("Switch Unwrap", ["EVENT_LEFT_ARROW", "EVENT_RIGHT_ARROW"]),
+            ("Exit", ["MOUSE_LMB", "EVENT_ESC"]),
+        ],
+        context,
+    )
 
 
 class UVGAMI_OT_view_unwrap(bpy.types.Operator):
@@ -94,7 +105,7 @@ class UVGAMI_OT_view_unwrap(bpy.types.Operator):
 
         start_viewer_draw()
         self._show(unwrap)
-        self.report({"INFO"}, "Click to exit viewer")
+        workspace.status_text_set(_draw_viewer_status)
         context.window_manager.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
@@ -132,6 +143,8 @@ class UVGAMI_OT_view_unwrap(bpy.types.Operator):
 
             # both ops are deferred a tick but process in order
             workspace = bpy.data.workspaces.get(VIEWER_WORKSPACE)
+            if workspace is not None:
+                workspace.status_text_set(None)
             if workspace is not None and context.window.workspace == workspace:
                 bpy.ops.workspace.delete()
             restore = bpy.data.workspaces.get(self.old_workspace)

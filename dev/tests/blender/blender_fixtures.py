@@ -2,6 +2,7 @@ import importlib
 import pathlib
 
 import background_blender
+import bmesh
 import bpy
 import pytest
 import timer_pump
@@ -31,26 +32,13 @@ needs_xatlas = pytest.mark.skipif(
 )
 
 
-def _partuv_installed():
-    partuv = addon.src.engines.partuv
-    if not partuv.ENGINE.is_installed():
-        return False
-    repo = partuv.find_partuv_dev_repo()
-    venv = partuv.paths.get_partuv_venv_path() if repo is None else repo / ".venv"
-    return any(
-        next(venv.glob(pattern), None) is not None
-        for pattern in ("*/site-packages/partuv-*", "*/*/site-packages/partuv-*")
-    )
-
-
 needs_partuv = pytest.mark.skipif(
-    not _partuv_installed(), reason="partuv is not installed for this blender"
+    addon.src.utils.engine_binaries.get_dev_build_path("partuv") is None,
+    reason="no local partuv binary, and downloading one would need the network",
 )
 
 
-PROXY_FACES_MINIMUM = addon.src.ui.props.UVGAMI_PG_properties.bl_rna.properties[
-    "proxy_faces"
-].hard_min
+SMALL_PROXY_FACES = 100
 # (islands, seams) on the balanced unwrap, recorded 2026-08-22 at optcuts 1.20,
 # the hard surface rows 2026-10-24 on the placed seams route
 EXPECTED = {
@@ -109,6 +97,22 @@ def add_sphere(name):
     )
 
 
+SEAM_RESTRICTIONS_GROUP = addon.src.guides.SEAM_RESTRICTIONS_GROUP
+# blender's 16 ring sphere has rings at z 0.71 and 0.56
+CAP_PAINT_Z = 0.6
+CAP_OUTLINE_Z = 0.56
+
+
+def paint_cap(obj, *, one_sided):
+    group = obj.vertex_groups.new(name=SEAM_RESTRICTIONS_GROUP)
+    painted = [
+        v.index
+        for v in obj.data.vertices
+        if v.co.z > CAP_PAINT_Z and (v.co.x >= 0 or not one_sided)
+    ]
+    group.add(painted, 1.0, "REPLACE")
+
+
 def add_dense_sphere(name, location=(0, 0, 0)):
     return add_primitive(
         name,
@@ -117,6 +121,50 @@ def add_dense_sphere(name, location=(0, 0, 0)):
         ring_count=32,
         location=location,
     )
+
+
+# a loose cube inside the cylinder's bounding box and off its mirror plane
+LOOSE_CUBE_CENTER = (0.5, 0.5, 0.5)
+LOOSE_CUBE_SIZE = 0.3
+
+
+def cylinder_with_loose_cube():
+    # the cylinder obj fixture's triangles don't mirror, which sends it whole instead of bisected
+    cylinder = add_primitive(
+        "cylinder",
+        bpy.ops.mesh.primitive_cylinder_add,
+        vertices=48,
+        depth=3,
+        end_fill_type="TRIFAN",
+    )
+    cube = add_cube("cube", size=LOOSE_CUBE_SIZE, location=LOOSE_CUBE_CENTER)
+    obj = join([cylinder, cube])
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    return obj
+
+
+# within the cube's own box, the cylinder wall passes 0.2 outside it
+def is_loose_cube_face(center):
+    return all(
+        abs(value - target) <= LOOSE_CUBE_SIZE / 2 + 1e-4
+        for value, target in zip(center, LOOSE_CUBE_CENTER)
+    )
+
+
+def loose_cube_faces(mesh):
+    return [polygon for polygon in mesh.polygons if is_loose_cube_face(polygon.center)]
+
+
+# a copy of the mesh without the loose cube, for checks that walk every vertex's mirror
+def without_loose_cube(mesh):
+    copy = mesh.copy()
+    bm = bmesh.new()
+    bm.from_mesh(copy)
+    cube = [face for face in bm.faces if is_loose_cube_face(face.calc_center_median())]
+    bmesh.ops.delete(bm, geom=cube, context="FACES")
+    bm.to_mesh(copy)
+    bm.free()
+    return copy
 
 
 def select(objects):
@@ -155,6 +203,14 @@ def side_uvs(obj, second):
 @pytest.fixture(autouse=True)
 def empty_scene():
     bpy.ops.wm.read_homefile(use_empty=True)
+
+
+@pytest.fixture
+def proxy_target(monkeypatch):
+    def set_target(faces):
+        monkeypatch.setattr(addon.src.proxy, "PROXY_TARGET_FACES", faces)
+
+    return set_target
 
 
 @pytest.fixture

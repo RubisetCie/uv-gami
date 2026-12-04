@@ -17,7 +17,7 @@ LABELS_NAME = "labels.txt"
 UVS_NAME = "uvs.txt"
 OUTPUT_NAME = "output.txt"
 
-MirrorAxis = namedtuple("MirrorAxis", "axis exact crosses partners")
+MirrorAxis = namedtuple("MirrorAxis", "axis exact crosses partners symmetric")
 
 
 def _read_integers(folder):
@@ -33,12 +33,29 @@ def _plane_flags(center, axis=None, tolerance=None):
     return flags
 
 
+def write_face_mask(path, mask):
+    path.write_text(
+        "".join(f"{int(flag)}\n" for flag in numpy.asarray(mask, dtype=bool).tolist())
+    )
+
+
 def _start(
-    command, workdir, subcommand, positions, faces, flags, read, labels=None, uvs=None
+    command,
+    workdir,
+    subcommand,
+    positions,
+    faces,
+    flags,
+    read,
+    labels=None,
+    uvs=None,
+    symmetric=None,
 ):
     folder = new_run_folder(workdir)
     input_path = folder / INPUT_NAME
     write_obj(input_path, numpy.asarray(positions, dtype=numpy.float64).tolist(), faces)
+    if symmetric is not None:
+        write_face_mask(folder / f"{input_path.stem}_symmetric", symmetric)
     paths = [input_path]
     if labels is not None:
         paths.append(folder / LABELS_NAME)
@@ -57,10 +74,11 @@ def _start(
     )
 
 
-def faces_mirror(corners, totals, partners):
+def faces_mirror(corners, totals, partners, symmetric_faces):
     starts = face_starts(totals)
-    for size in numpy.unique(totals):
-        rows = corners[starts[totals == size][:, None] + numpy.arange(size)]
+    for size in numpy.unique(totals[symmetric_faces]):
+        chosen = (totals == size) & symmetric_faces
+        rows = corners[starts[chosen][:, None] + numpy.arange(size)]
         mirrored = partners[rows]
         if (mirrored < 0).any():
             return False
@@ -75,6 +93,34 @@ def partner_map(partner):
     return {v: int(m) for v, m in enumerate(partner.tolist()) if m >= 0}
 
 
+def face_partners(corners, totals, vertex_partners):
+    starts = face_starts(totals)
+    partners = numpy.full(len(totals), -1, dtype=numpy.int64)
+    for size in numpy.unique(totals).tolist():
+        faces = numpy.flatnonzero(totals == size)
+        rows = corners[starts[faces][:, None] + numpy.arange(size)]
+        face_of_vertices = {
+            tuple(row): face
+            for row, face in zip(numpy.sort(rows, axis=1).tolist(), faces.tolist())
+        }
+        mirrored = vertex_partners[rows]
+        complete = (mirrored >= 0).all(axis=1)
+        mirrored_rows = numpy.sort(mirrored[complete], axis=1).tolist()
+        for face, row in zip(faces[complete].tolist(), mirrored_rows):
+            partners[face] = face_of_vertices.get(tuple(row), -1)
+    return partners
+
+
+def region_partners(labels, face_partners):
+    mirrored = face_partners >= 0
+    pairs = numpy.stack([labels[mirrored], labels[face_partners[mirrored]]], axis=1)
+    pairs, counts = numpy.unique(
+        pairs[(pairs > 0).all(axis=1)], axis=0, return_counts=True
+    )
+    # dict keeps the last value per key
+    return dict(pairs[numpy.argsort(counts, kind="stable")].tolist())
+
+
 def start_symmetric_axis(
     command, workdir, positions, corners, totals, center, tolerance
 ):
@@ -82,9 +128,14 @@ def start_symmetric_axis(
         words = done_text(folder).split()
         if words == ["none"]:
             return None
-        axis, exactness, crossing = words
+        axis, exactness, crossing, _ = words
+        partners, symmetric = _read_integers(folder).reshape(-1, 2).T
         return MirrorAxis(
-            axis, exactness == "exact", crossing == "crossing", _read_integers(folder)
+            axis,
+            exactness == "exact",
+            crossing == "crossing",
+            partners,
+            symmetric == 1,
         )
 
     faces = faces_from_arrays(corners, totals)
@@ -108,7 +159,16 @@ MirroredRegions = namedtuple(
 
 
 def symmetric_regions(
-    command, workdir, positions, corners, totals, labels, axis, center, tolerance
+    command,
+    workdir,
+    positions,
+    corners,
+    totals,
+    labels,
+    axis,
+    center,
+    tolerance,
+    symmetric,
 ):
     def read(folder):
         kept_side, region_count = map(int, done_text(folder).split())
@@ -124,7 +184,15 @@ def symmetric_regions(
     faces = faces_from_arrays(corners, totals)
     flags = _plane_flags(center, axis=axis, tolerance=tolerance)
     run = _start(
-        command, workdir, "mirror-regions", positions, faces, flags, read, labels=labels
+        command,
+        workdir,
+        "mirror-regions",
+        positions,
+        faces,
+        flags,
+        read,
+        labels=labels,
+        symmetric=symmetric,
     )
     return poll_run(run, None)
 
@@ -133,14 +201,29 @@ class FaceSpansCharts(EngineError):
     pass
 
 
+class FaceHasNoMirror(EngineError):
+    pass
+
+
 def mirrored_uvs(
-    command, workdir, positions, corners, totals, uvs, center, axis, tolerance
+    command,
+    workdir,
+    positions,
+    corners,
+    totals,
+    uvs,
+    center,
+    axis,
+    tolerance,
+    symmetric,
 ):
     def read(folder):
         if done_text(folder) == "spans-charts":
             raise FaceSpansCharts(
                 "a face's mirror image has its corners in two uv islands"
             )
+        if done_text(folder) == "no-mirror":
+            raise FaceHasNoMirror("a face on the negative side has no mirror face")
         values = numpy.loadtxt(folder / OUTPUT_NAME, dtype=numpy.float64, ndmin=2)
         if values.shape != uvs.shape:
             raise EngineError(
@@ -150,5 +233,15 @@ def mirrored_uvs(
 
     faces = faces_from_arrays(corners, totals)
     flags = _plane_flags(center, axis=axis, tolerance=tolerance)
-    run = _start(command, workdir, "mirror-uvs", positions, faces, flags, read, uvs=uvs)
+    run = _start(
+        command,
+        workdir,
+        "mirror-uvs",
+        positions,
+        faces,
+        flags,
+        read,
+        uvs=uvs,
+        symmetric=symmetric,
+    )
     return poll_run(run, None)

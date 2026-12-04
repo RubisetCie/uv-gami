@@ -16,13 +16,24 @@ from ..no_bpy import (
     islands_from_uvs,
 )
 from ..no_bpy.mesh import moved_island_uvs, next_corners_in_face
-from ..no_bpy.worker import WorkerError
+from ..no_bpy.preseed import classify_job
+from ..no_bpy.worker import WorkerError, cached_worker
 from ..part_overrides import (
     piece_keeps_uvs,
     # piece_priority_override,
     read_overrides,
+    surface_modes,
 )
-from ..proxy import ProxyCopyUVs, ProxyUVs, make_proxy, mirror_proxy
+from ..proxy import (
+    ProxyCopyUVs,
+    ProxyUVs,
+    make_proxy,
+    make_proxy_with_modes,
+    mirror_proxy,
+    needs_proxy,
+    parts_for_auto_proxy,
+    proxy_trigger_faces,
+)
 from ..similar import find_twins, write_twin_output
 from ..symmetry import (
     MirrorUVs,
@@ -43,14 +54,20 @@ from ..utils.mesh import (
     mark_not_unwrapped,
     mesh_arrays,
     new_bmesh,
+    painted_faces,
     set_bmesh,
     set_loop_uvs,
+    symmetric_faces,
     triangulate,
     world_positions,
+    write_painted_faces,
+    write_symmetric_faces,
 )
-from ..utils.paths import unused_input_path
+from ..utils.paths import get_extension_dir_path, unused_input_path
+from ..utils.uvgami_tools import tools_command
 from .handler import handle_start_error
 from .job import (
+    CopyModifiers,
     HideInput,
     Join,
     Preserve,
@@ -211,6 +228,7 @@ class InputExporter:
         symmetrize_job = unwrap.symmetrize_job
         if (
             symmetrize_job is not None
+            and unwrap.symmetric
             and not unwrap.keeps_uvs
             and (unwrap.preseeded or not unwrap.has_uvs)
         ):
@@ -281,10 +299,8 @@ class InputExporter:
         return new_edges
 
     def _write_guide_file(self, obj, path, props, vertex_of_uv):
-        if not (
-            self.engine.supports_guided and props.avoid_seams
+        if not self.engine.paint_is_seam_cost(props):
             # (props.avoid_seams or props.reduce_stretching)
-        ):
             return
         weights = painted_weight_by_vertex(obj)
         if not weights:
@@ -337,6 +353,7 @@ class InputExporter:
             "vertex_count": len(obj.data.vertices),
             "shading_modifiers": get_shading_modifiers(obj),
             "overrides": read_overrides(obj.data),
+            "painted_faces": painted_faces(obj.data),
         }
 
 
@@ -350,7 +367,16 @@ def invalid_piece_reason(obj, *, had_uv_layer):
     return None
 
 
-MeshInput = namedtuple("MeshInput", ["copy", "original", "name", "proxy_parts"])
+MeshInput = namedtuple(
+    "MeshInput", ["copy", "original", "name", "proxy_parts", "modifiers_cleared"]
+)
+
+
+def piece_is_symmetric(piece):
+    flags = symmetric_faces(piece.data)
+    if flags.any() and not flags.all():
+        raise RuntimeError(f"{piece.name} mixes symmetric and asymmetric faces")
+    return bool(flags.all())
 
 
 def symmetry_job(symmetry):
@@ -364,7 +390,14 @@ def symmetry_job(symmetry):
     )
 
 
-PendingWork = namedtuple("PendingWork", ["task", "obj", "finish"])
+PendingWork = namedtuple("PendingWork", ["task", "obj", "step", "finish"])
+PREPARATION_STEPS = (
+    "symmetry",
+    "painted outline",
+    "segmentation",
+    "preseed",
+    "painted flatten",
+)
 
 
 class SessionBuilder:
@@ -430,16 +463,20 @@ class SessionBuilder:
         if check_exists(obj):
             bpy.data.objects.remove(obj, do_unlink=True)
 
-    def _wait(self, task, obj, finish):
-        self.pending = PendingWork(task, obj, finish)
+    def _wait(self, task, obj, step, finish):
+        self.pending = PendingWork(task, obj, step, finish)
         return 0.1
 
     def _advance(self):
         if self.pending is not None:
-            task, obj, finish = self.pending
+            task, obj, step, finish = self.pending
+            step_index = PREPARATION_STEPS.index(step)
+            slot_count = len(PREPARATION_STEPS) + 1
             if not task.done():
+                self.preparing[obj].fraction = (step_index + task.progress) / slot_count
                 return 0.1
             self.pending = None
+            self.preparing[obj].fraction = (step_index + 1) / slot_count
             if obj in self.cancelled:
                 self.cancelled.discard(obj)
                 task.close()
@@ -461,29 +498,93 @@ class SessionBuilder:
             painted=paints_seams(obj, self.engine, props),
         )
         if check is None:
-            return self._start_segmenting_or_preseed(obj, None)
+            return self._start_painted_outline(obj, None)
         return self._wait(
             check,
             obj,
-            lambda task: self._start_segmenting_or_preseed(obj, task.result()),
+            "symmetry",
+            lambda task: self._start_painted_outline(obj, task.result()),
         )
+
+    def _start_painted_outline(self, obj, symmetry):
+        if not self.engine.paints_islands(manager.props):
+            return self._start_segmenting_or_preseed(obj, symmetry)
+        from ..painted_islands import outline_work, weight_painted_faces
+
+        painted = weight_painted_faces(obj)
+        if not painted.any():
+            return self._start_segmenting_or_preseed(obj, symmetry)
+        return self._wait(
+            outline_work(obj, painted, symmetry),
+            obj,
+            "painted outline",
+            functools.partial(self._finish_painted_outline, obj=obj, symmetry=symmetry),
+        )
+
+    def _finish_painted_outline(self, task, *, obj, symmetry):
+        write_painted_faces(obj.data, task.result())
+        return self._start_segmenting_or_preseed(obj, symmetry)
 
     def _start_segmenting_or_preseed(self, obj, symmetry):
         props = manager.props
-        if not self.engine.splits_regions(props):
-            return self._start_preseed(obj, symmetry)
-        from ..segmentation import segment_work
+        # the proxy, the region split and the separation renumber faces and carry face attributes
+        if symmetry is not None:
+            symmetric = numpy.asarray(symmetry.symmetric_faces, dtype=bool)
+            write_symmetric_faces(obj.data, symmetric & ~painted_faces(obj.data))
+        from ..segmentation import segment_work, stored_regions
 
+        nothing_to_split = (
+            not self.engine.segments_automatically
+            and not props.material_seams
+            and stored_regions(obj.data) is None
+        )
+        if not self.engine.splits_regions(props) or nothing_to_split:
+            if self.inputs[obj].proxy_parts is None or props.proxy_mode != "AUTO":
+                return self._start_preseed(obj, symmetry)
+            return self._start_classifying(obj, symmetry)
         worker = segment_work(
             obj.data,
             world_positions(obj.data, applied_matrix(obj)),
             self.segment_command,
             self.engine.unset_surface_mode(props),
+            fine_cut=False,
+            material_seams=props.material_seams,
         )
         return self._wait(
             worker,
             obj,
+            "segmentation",
             functools.partial(self._finish_segmenting, obj=obj, symmetry=symmetry),
+        )
+
+    def _start_classifying(self, obj, symmetry, border_edges=()):
+        worker = cached_worker(
+            classify_job,
+            tools_command(),
+            get_extension_dir_path() / "segment",
+            *mesh_arrays(obj.data),
+            surface_modes(obj.data, self.engine.proxy_surface_mode(manager.props)),
+        )
+        return self._wait(
+            worker,
+            obj,
+            "segmentation",
+            functools.partial(
+                self._finish_classifying,
+                obj=obj,
+                symmetry=symmetry,
+                border_edges=border_edges,
+            ),
+        )
+
+    def _finish_classifying(self, task, *, obj, symmetry, border_edges):
+        try:
+            modes = task.result()
+        except (EngineError, WorkerError) as error:
+            logger.add_error(f"{self.inputs[obj].name}: classifying failed, {error}")
+            return self._start_preseed(obj, symmetry, border_edges=border_edges)
+        return self._start_preseed(
+            obj, symmetry, surface_modes=modes, border_edges=border_edges
         )
 
     def _finish_segmenting(self, task, *, obj, symmetry):
@@ -492,39 +593,65 @@ class SessionBuilder:
         except (EngineError, WorkerError) as error:
             logger.add_error(f"{self.inputs[obj].name}: segmentation failed, {error}")
             return self._start_preseed(obj, symmetry)
-        border_positions = None
-        parts = None
         symmetry, segmentation = mirror_segmentation(
             *mesh_arrays(obj.data),
             segmentation,
             symmetry,
         )
-        if segmentation.border_edges:
-            from ..segmentation import split_on_borders
-
-            border_positions, parts = split_on_borders(obj, segmentation.border_edges)
+        has_proxy_parts = self.inputs[obj].proxy_parts is not None
+        if has_proxy_parts and self.engine.classifies_for_proxy_alone(manager.props):
+            return self._start_classifying(
+                obj, symmetry, border_edges=segmentation.border_edges
+            )
         return self._start_preseed(
             obj,
             symmetry,
             surface_modes=segmentation.surface_modes,
-            parts=parts,
-            border_positions=border_positions,
+            border_edges=segmentation.border_edges,
         )
 
-    def _start_preseed(
-        self,
-        obj,
-        symmetry,
-        surface_modes=None,
-        parts=None,
-        border_positions=None,
-    ):
+    def _start_preseed(self, obj, symmetry, surface_modes=None, border_edges=()):
         props = manager.props
-        proxied = self.inputs[obj].proxy_parts is not None
-        if proxied:
+        painted = painted_faces(obj.data)
+        if painted.any():
+            from ..no_bpy.painted_islands import borders_outside_paint, outline_edges
+
+            corners, totals = loop_vertices_and_face_sizes(obj.data)
+            border_edges = borders_outside_paint(corners, totals, painted, border_edges)
+            outline = outline_edges(corners, totals, painted)
+            # region borders often run along the paint outline
+            border_edges = sorted(
+                {tuple(sorted(edge)) for edge in border_edges}
+                | set(map(tuple, outline.tolist()))
+            )
+        border_positions = None
+        parts = None
+        if border_edges:
+            from ..segmentation import split_on_borders
+
+            border_positions, parts = split_on_borders(obj, border_edges)
+        entry = self.inputs[obj]
+        if entry.proxy_parts is not None:
             if parts is None:
-                parts = self.inputs[obj].proxy_parts
-            surface_modes = self._make_proxy(obj, props, parts, surface_modes, symmetry)
+                parts = entry.proxy_parts
+            if painted.any():
+                from ..painted_islands import parts_without_painted
+
+                parts = parts_without_painted(parts, obj.data, painted)
+            if surface_modes is not None and props.proxy_mode == "AUTO":
+                parts = parts_for_auto_proxy(
+                    parts,
+                    obj.data,
+                    surface_modes,
+                    self.engine.auto_proxy_hard_surface_faces,
+                )
+            if needs_proxy(obj, proxy_trigger_faces(props), parts):
+                surface_modes = self._make_proxy(
+                    obj, props, parts, surface_modes, symmetry
+                )
+            else:
+                self.inputs[obj] = entry._replace(proxy_parts=None)
+        proxied = self.inputs[obj].proxy_parts is not None
         plane = None
         if symmetry is not None and symmetry.kind == "WHOLE":
             partners = symmetry.partners
@@ -532,7 +659,7 @@ class SessionBuilder:
                 partners = mesh_mirror_partners(
                     obj.data, symmetry.center, symmetry.axis
                 )
-            plane = ("XYZ".index(symmetry.axis), partners)
+            plane = ("XYZ".index(symmetry.axis), partners, symmetric_faces(obj.data))
 
         separate = functools.partial(
             self._separate,
@@ -540,6 +667,7 @@ class SessionBuilder:
             symmetrize_job=symmetry_job(symmetry),
             had_uv_layer=obj.data.uv_layers.active is not None,
             border_positions=border_positions,
+            border_edges=border_edges,
         )
         work = self.engine.preseed_work(obj, props, plane, surface_modes)
         if work is None:
@@ -548,6 +676,7 @@ class SessionBuilder:
         return self._wait(
             worker,
             obj,
+            "preseed",
             functools.partial(
                 self._finish_preseed, obj=obj, apply=apply, separate=separate
             ),
@@ -556,13 +685,12 @@ class SessionBuilder:
     def _make_proxy(self, obj, props, parts, surface_modes, symmetry):
         # Decimate modifiers only evaluate on objects in the scene
         bpy.context.scene.collection.objects.link(obj)
+        trigger_faces = proxy_trigger_faces(props)
         if surface_modes is None:
-            make_proxy(obj, props.proxy_faces, parts)
+            make_proxy(obj, trigger_faces, parts)
         else:
-            from ..segmentation import make_segmented_proxy
-
-            surface_modes = make_segmented_proxy(
-                obj, props.proxy_faces, parts, surface_modes
+            surface_modes = make_proxy_with_modes(
+                obj, trigger_faces, parts, surface_modes
             )
         bpy.context.scene.collection.objects.unlink(obj)
         if symmetry is None:
@@ -590,11 +718,17 @@ class SessionBuilder:
             and obj.data.uv_layers.active is not None
         )
         keeps_uvs = piece_keeps_uvs(obj.data)
+        if self.engine.paints_islands(props):
+            from ..painted_islands import piece_is_painted
+
+            keeps_uvs = keeps_uvs or piece_is_painted(obj)
         unwrap = Unwrap(
             name=piece_name,
             input_name=input_name,
             path=path,
             preseeded=preseeded and uses_uvs and not keeps_uvs,
+            symmetric=jobs["symmetrize_job"] is not None and piece_is_symmetric(obj),
+            had_preparation=True,
             **jobs,
         )
         unwrap.has_uvs = uses_uvs
@@ -604,11 +738,80 @@ class SessionBuilder:
         manager.add(unwrap)
 
     def _separate(
-        self, obj, *, preseeded, symmetrize_job, had_uv_layer, border_positions
+        self,
+        obj,
+        *,
+        preseeded,
+        symmetrize_job,
+        had_uv_layer,
+        border_positions,
+        border_edges,
     ):
-        props = manager.props
         if symmetrize_job is not None:
             symmetrize_job.cut(obj)
+        separate = functools.partial(
+            self._separate_pieces,
+            obj,
+            preseeded=preseeded,
+            symmetrize_job=symmetrize_job,
+            had_uv_layer=had_uv_layer,
+            border_positions=border_positions,
+            border_edges=border_edges,
+        )
+        painted = painted_faces(obj.data)
+        if not painted.any():
+            return separate()
+        from ..no_bpy.painted_islands import unpaint_closed_parts
+
+        open_painted = unpaint_closed_parts(
+            *loop_vertices_and_face_sizes(obj.data), painted
+        )
+        if (open_painted != painted).any():
+            logger.add_error(
+                f"{self.inputs[obj].name}: paint covers a whole closed part,"
+                " unwrapped it normally"
+            )
+            painted = open_painted
+            write_painted_faces(obj.data, painted)
+        if not painted.any():
+            return separate()
+        from ..painted_islands import flatten_work
+
+        return self._wait(
+            flatten_work(obj, painted),
+            obj,
+            "painted flatten",
+            functools.partial(
+                self._finish_painted_flatten,
+                obj=obj,
+                painted=painted,
+                separate=separate,
+            ),
+        )
+
+    def _finish_painted_flatten(self, task, *, obj, painted, separate):
+        from ..painted_islands import apply_painted_uvs
+
+        flattened = task.result()
+        if flattened.overlapping_islands:
+            logger.add_error(
+                f"{self.inputs[obj].name}: a painted area overlaps itself,"
+                " paint a smaller area"
+            )
+        apply_painted_uvs(obj.data, painted, flattened.corner_uvs)
+        return separate()
+
+    def _separate_pieces(
+        self,
+        obj,
+        *,
+        preseeded,
+        symmetrize_job,
+        had_uv_layer,
+        border_positions,
+        border_edges,
+    ):
+        props = manager.props
         has_uvs = preseeded or self.engine.uses_import_uvs(props)
         bpy.context.scene.collection.objects.link(obj)
         self.temp_collection.objects.unlink(obj)
@@ -637,10 +840,20 @@ class SessionBuilder:
                 manager.moved_to_invalid = True
 
         entry = self.inputs[obj]
+        mirror = None
+        if entry.proxy_parts is not None and symmetrize_job is not None:
+            mirror = symmetrize_job.transfer_mirror(entry.original.data)
         if entry.proxy_parts is not None and props.transfer_uvs:
-            transfer_uvs_job = ProxyUVs(entry.original)
+            transfer_uvs_job = ProxyUVs(
+                entry.original, border_edges=border_edges, mirror=mirror
+            )
         elif entry.proxy_parts is not None:
-            transfer_uvs_job = ProxyCopyUVs(entry.original)
+            transfer_uvs_job = ProxyCopyUVs(
+                entry.original,
+                border_edges=border_edges,
+                mirror=mirror,
+                keep_quads=props.keep_quads and self.engine.supports_keep_quads,
+            )
         elif props.transfer_uvs:
             transfer_uvs_job = TransferUVs(entry.original)
         else:
@@ -651,6 +864,9 @@ class SessionBuilder:
             "symmetrize_job": symmetrize_job,
             "transfer_uvs_job": transfer_uvs_job,
             "segment_weld_job": weld_job,
+            "copy_modifiers_job": CopyModifiers(entry.original)
+            if entry.modifiers_cleared and transfer_uvs_job is None
+            else None,
         }
         claimed = manager.claimed_paths()
         for index, piece in enumerate(valid):

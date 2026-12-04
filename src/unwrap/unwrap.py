@@ -26,8 +26,9 @@ ExportData = collections.namedtuple(
         "face_smooth",
         "shading_modifiers",
         "overrides",
+        "painted_faces",
     ],
-    defaults=((), (), (), {}, (), (), {}),
+    defaults=((), (), (), {}, (), (), {}, ()),
 )
 
 
@@ -43,11 +44,16 @@ class Unwrap:
         symmetrize_job=None,
         transfer_uvs_job=None,
         segment_weld_job=None,
+        copy_modifiers_job=None,
         preseeded: bool = False,
+        symmetric: bool = False,
+        had_preparation: bool = False,
     ):
         self.name = name
         self.input_name = input_name
         self.preseeded = preseeded
+        self.symmetric = symmetric
+        self.had_preparation = had_preparation
 
         self.path = path
         self.output_path = engine_output_path(self.path)
@@ -60,6 +66,7 @@ class Unwrap:
         self.symmetrize_job = symmetrize_job
         self.transfer_uvs_job = transfer_uvs_job
         self.segment_weld_job = segment_weld_job
+        self.copy_modifiers_job = copy_modifiers_job
 
         self.copy_of = None
         self.copy_matrix = None

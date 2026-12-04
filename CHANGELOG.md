@@ -1,5 +1,47 @@
 # Changelog
 
+## 2.5.0
+
+**New:**
+
+- Plan mode: combines Preview, edit regions, and edit parts
+- PartUV Tree segmentation mode
+- Seams on material borders option
+- PartUV on MacOs
+- Proxy, keep quads, and seam restrictions for PartUV and xatlas
+
+**Improvements:**
+
+- Segmentation for PartUV
+- Hard surface mode about twice as fast
+- Faster Import UVs on most meshes
+- Faster edit regions loops on high poly meshes
+- Improved progress bar during pre and post unwrap
+- Docs button link in the Misc panel
+
+**Bug Fixes:**
+
+- Fix optcuts hang on Linux and macOS
+- Some other bug fixes
+
+## 2.4.0
+
+**New:**
+
+- Edit regions: Change segmentation regions by hand
+- Per-part symmetry
+- Proxy Auto option
+
+**Improvements:**
+
+- Improved seam restrictions and proxy
+- Segmentation and proxy speedups
+
+**Bug Fixes:**
+
+- Fix stack similar with keep quads
+- Fix some crashes
+
 ## 2.3.0
 
 **New:**

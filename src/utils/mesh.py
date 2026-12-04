@@ -65,6 +65,55 @@ def loop_starts(mesh):
     return starts
 
 
+def material_indices(mesh):
+    indices = numpy.empty(len(mesh.polygons), dtype=numpy.int64)
+    mesh.polygons.foreach_get("material_index", indices)
+    return indices
+
+
+SYMMETRIC_ATTRIBUTE = "uvgami_symmetric"
+
+
+def write_symmetric_faces(mesh, mask):
+    attribute = mesh.attributes.get(SYMMETRIC_ATTRIBUTE) or mesh.attributes.new(
+        SYMMETRIC_ATTRIBUTE, "INT", "FACE"
+    )
+    attribute.data.foreach_set("value", numpy.asarray(mask, dtype=numpy.int32))
+
+
+def symmetric_faces(mesh):
+    values = numpy.empty(len(mesh.polygons), dtype=numpy.int32)
+    mesh.attributes[SYMMETRIC_ATTRIBUTE].data.foreach_get("value", values)
+    return values == 1
+
+
+PAINTED_ATTRIBUTE = "uvgami_painted"
+
+
+def write_painted_faces(mesh, mask):
+    attribute = mesh.attributes.get(PAINTED_ATTRIBUTE) or mesh.attributes.new(
+        PAINTED_ATTRIBUTE, "BOOLEAN", "FACE"
+    )
+    attribute.data.foreach_set("value", numpy.asarray(mask, dtype=bool))
+
+
+def painted_faces(mesh):
+    values = numpy.zeros(len(mesh.polygons), dtype=bool)
+    attribute = mesh.attributes.get(PAINTED_ATTRIBUTE)
+    if attribute is not None:
+        attribute.data.foreach_get("value", values)
+    return values
+
+
+def activate_uv_layer(mesh):
+    if mesh.uv_layers.active is not None:
+        return
+    # joins onto a mesh without uvs keep the other mesh's layer with none active
+    mesh.uv_layers.active = (
+        mesh.uv_layers[0] if mesh.uv_layers else mesh.uv_layers.new()
+    )
+
+
 def loop_uvs(mesh):
     flat = numpy.empty(len(mesh.loops) * 2)
     mesh.uv_layers.active.data.foreach_get("uv", flat)
@@ -204,11 +253,13 @@ def move_to_collection(obj, target):
 
 
 def check_collection(name):
-    collection = bpy.data.collections.get(name)
-    if collection is None:
-        collection = bpy.data.collections.new(name)
-    if not bpy.context.scene.user_of_id(collection):
-        bpy.context.scene.collection.children.link(collection)
+    scene_collection = bpy.context.scene.collection
+    for collection in scene_collection.children_recursive:
+        # blender names a second collection with the same name "<name>.001"
+        if name in (collection.name, collection.name.rpartition(".")[0]):
+            return collection
+    collection = bpy.data.collections.new(name)
+    scene_collection.children.link(collection)
     return collection
 
 
