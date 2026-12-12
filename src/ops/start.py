@@ -49,7 +49,9 @@ class UVGAMI_OT_start(bpy.types.Operator):
         try:
             info = logger.new_info()
             info.engine = engine.describe()
-            info.settings = describe_settings(props, unwrap_settings(props))
+            info.settings = describe_settings(
+                props, unwrap_settings(props, context.selected_objects)
+            )
 
             # leaving edit mode flushes the mesh the copies below take
             active = context.active_object
@@ -112,7 +114,7 @@ class UVGAMI_OT_start(bpy.types.Operator):
         bpy.ops.wm.save_as_mainfile("INVOKE_DEFAULT")
         self.report(
             {"WARNING"},
-            "Autosave is turned on. Save the file before starting UVgami",
+            "Autosave is turned on, save the file before starting UVgami",
         )
         return True
 

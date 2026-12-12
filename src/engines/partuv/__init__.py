@@ -47,21 +47,21 @@ TREE_SEGMENTATION = 2
 _GEOMETRIC_ITEM = (
     "GEOMETRIC",
     "Geometric",
-    "Geometric clustering. Faster but more seams",
+    "Faster than AI, but makes more seams",
     "",
     GEOMETRIC_SEGMENTATION,
 )
 _TREE_ITEM = (
     "TREE",
     "Tree",
-    "Splits the mesh into parts by shape. No AI model needed",
+    "Splits the mesh into parts by shape",
     "",
     TREE_SEGMENTATION,
 )
 _AI_ITEM = (
     "AI",
     "AI",
-    "AI segmentation. Better results than geometric",
+    "Splits the mesh with an AI model for better results than geometric",
     "",
     AI_SEGMENTATION,
 )
@@ -102,6 +102,18 @@ def is_ai_segmentation_available():
     return partfield is not None and partfield.is_ai_segmentation_available()
 
 
+def output_args(props):
+    _, output_dir = get_io_dir_paths()
+    return [
+        "--output-dir",
+        str(output_dir),
+        "--overwrite",
+        "--threshold",
+        PRIORITY_VALUES[props.priority],
+        "--visual",
+    ]
+
+
 @dataclass
 class PartuvRun:
     partuv_path: pathlib.Path
@@ -115,11 +127,11 @@ class PartuvEngine(CachedUpdateNotice, Engine):
     description = "Fewer islands and can be faster on dense meshes"
     icon = "MOD_EXPLODE"
     supports_regions = True
+    supports_no_seams = True
     supports_symmetry = True
     supports_proxy = True
     supports_keep_quads = True
     supports_material_seams = True
-    supports_painted_islands = True
     property_group = UVGAMI_PG_partuv
     has_install_controls = True
     install_owner = "partuv"
@@ -265,26 +277,26 @@ class PartuvEngine(CachedUpdateNotice, Engine):
         return self.build_batch_args(ctx, [input_path], props)
 
     def build_batch_args(self, ctx, input_paths, props):
-        input_dir, output_dir = get_io_dir_paths()
+        input_dir, _ = get_io_dir_paths()
         # windows caps a command line near 32k characters
         input_list = input_dir / f"{input_paths[0].stem}_inputs.txt"
         input_list.write_text(
             "\n".join(str(path) for path in input_paths) + "\n", encoding="utf-8"
         )
-        shared = [
-            "--input-list",
-            str(input_list),
-            "--output-dir",
-            str(output_dir),
-            "--overwrite",
-            "--threshold",
-            PRIORITY_VALUES[props.priority],
-            "--visual",
-        ]
+        return partfield.build_partfield_args(
+            ["--input-list", str(input_list), *output_args(props)], ctx.partuv_path
+        )
+
+    def build_shared_args(self, ctx, input_path, props, threads):
         segmentation = props.partuv.segmentation
         if segmentation == "AI":
-            return partfield.build_partfield_args(shared, ctx.partuv_path)
-        args = [str(ctx.partuv_path), *shared, "--segmentation", segmentation.lower()]
+            return None
+        args = [
+            str(ctx.partuv_path),
+            *output_args(props),
+            "--segmentation",
+            segmentation.lower(),
+        ]
         if segmentation == "TREE":
             args += ["--uvgami-tools-path", ctx.tools_path]
         return args
@@ -296,6 +308,7 @@ class PartuvEngine(CachedUpdateNotice, Engine):
             3: EngineFailure("PartUV could not start", moves_to_invalid=False),
             4: EngineFailure("PartUV failed on this mesh", moves_to_invalid=True),
             5: EngineFailure("PartUV produced invalid output", moves_to_invalid=True),
+            6: EngineFailure("Zero Area Faces", moves_to_invalid=True),
         }.get(code) or super().describe_failure(code)
 
     def stop(self, process, ctx):

@@ -19,14 +19,12 @@ def idle_task_state():
 task_state = idle_task_state()
 
 
-INSTALL_AREAS = ("PREFERENCES", "VIEW_3D", "IMAGE_EDITOR")
-
 DOWNLOADED_MESSAGE = "Engine downloaded"
 DELETED_MESSAGE = "Engine deleted"
 DELETE_DESCRIPTION = "Delete the engine"
-NOT_DOWNLOADED_ERROR = "Engine not downloaded. Download it in the add-on preferences"
+NOT_DOWNLOADED_ERROR = "Engine not downloaded, download it in the add-on preferences"
 ENGINE_TOO_OLD_ERROR = (
-    "This update needs a newer engine. Download it in the add-on preferences"
+    "This update needs a newer engine, download it in the add-on preferences"
 )
 
 
@@ -73,6 +71,9 @@ def _run_task(task):
         task_state["error"] = str(error)
     finally:
         task_state["running"] = False
+
+
+INSTALL_AREAS = ("PREFERENCES", "VIEW_3D", "IMAGE_EDITOR")
 
 
 class InstallTask:

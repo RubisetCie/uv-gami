@@ -51,6 +51,8 @@ ENGINE_FILE_SUFFIXES = (
     "_fixed",
     "_plane",
     "_locked",
+    "_seams",
+    "_split_vertices",
     "_inputs.txt",
 )
 

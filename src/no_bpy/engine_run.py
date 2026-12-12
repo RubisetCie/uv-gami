@@ -107,6 +107,15 @@ def start_run(folder, args, env, out_path, face_count, read):
     return EngineRun(launch(folder, args, env), folder, out_path, face_count, read)
 
 
+def packed_mesh_arrays(mesh):
+    return [
+        numpy.array([len(mesh.positions), len(mesh.totals)], dtype=INTEGER),
+        numpy.asarray(mesh.positions, dtype=FLOAT).reshape(-1),
+        numpy.asarray(mesh.totals, dtype=INTEGER),
+        numpy.asarray(mesh.corners, dtype=INTEGER),
+    ]
+
+
 def start_packed(command, workdir, subcommand, arrays, read):
     folder = new_run_folder(workdir)
     with (folder / PACKED_INPUT_NAME).open("wb") as file:

@@ -2,7 +2,7 @@
 import functools
 import multiprocessing
 import time
-from collections import deque, namedtuple
+from collections import Counter, deque, namedtuple
 
 import bpy
 import mathutils
@@ -10,36 +10,25 @@ import numpy
 
 from ..grid import add_grid, grid_material
 from ..hard_surface import finish_hard_surface
-from ..no_bpy import faces_by_edge
-from ..no_bpy.uv_transfer import AMBIGUOUS_GEOMETRY
 from ..pack import pack_objects, show_seams
 from ..part_overrides import OVERRIDE_ATTRIBUTES
 from ..similar import write_twin_output
-from ..utils.io import import_obj
+from ..utils.io import import_obj, mesh_object
 from ..utils.mesh import (
     add_shading_modifiers,
     check_collection,
     check_exists,
     edit_restore,
-    face_vertices,
     mark_not_unwrapped,
     move_to_collection,
-    write_painted_faces,
+    write_no_seams_faces,
 )
 from ..utils.paths import clear_io_dir, get_io_dir_paths, get_preferences
 from ..utils.ui import popup, set_status, switch_solid_color, tag_redraw
 from .batch import BatchProcess, last_meaningful_line
-from .job import Join, Result, TransferReport
+from .job import Join, Result, TransferReport, merge_outputs
 from .logger import logger
 from .progress_bar import IDLE_PROGRESS, progress_bar
-
-STATUS_SECONDS = 5
-DISPATCH_SECONDS = 0.1
-QUEUED_DISPATCH_SECONDS = 0.02
-TRANSFER_PROGRESS_SHARE = 0.4
-PREPARATION_PROGRESS_SHARE = 0.2
-# sidebar rebuilds during a click drop the click
-PANEL_REDRAW_SECONDS = 1.0
 
 
 class SettingsCopy:
@@ -53,11 +42,11 @@ class SettingsCopy:
             elif isinstance(value, set):
                 value = set(value)
             setattr(self, prop.identifier, value)
-        # bl_rna.properties excludes plain python properties like avoid_seams
-        for cls in type(props).__mro__:
-            for name, attribute in vars(cls).items():
-                if isinstance(attribute, property) and not hasattr(self, name):
-                    setattr(self, name, getattr(props, name))
+        # # bl_rna.properties excludes plain python properties like reduce_stretching
+        # for cls in type(props).__mro__:
+        #     for name, attribute in vars(cls).items():
+        #         if isinstance(attribute, property) and not hasattr(self, name):
+        #             setattr(self, name, getattr(props, name))
 
 
 PendingTransfer = namedtuple(
@@ -73,7 +62,16 @@ class Preparing:
 
 
 EngineFailure = namedtuple("EngineFailure", ["unwrap", "handle", "detail"])
+
+
 STOP_SECONDS = 180
+STATUS_SECONDS = 5
+DISPATCH_SECONDS = 0.1
+QUEUED_DISPATCH_SECONDS = 0.02
+TRANSFER_PROGRESS_SHARE = 0.4
+PREPARATION_PROGRESS_SHARE = 0.2
+# sidebar rebuilds during a click drop the click
+PANEL_REDRAW_SECONDS = 1.0
 
 
 class UnwrapManager:
@@ -89,6 +87,7 @@ class UnwrapManager:
         self._dispatch_handle = None
         self.pieces_still_arriving = 0
         self.preparing = []
+        self.session_number = 0
         self.summary = []
         self.summary_failed = False
         self._reset_session()
@@ -102,8 +101,8 @@ class UnwrapManager:
         self.cancelled_transfers = set()
         self.transfer_uv_failed = False
         self.transfer_uv_fail_detail = ""
-        self.transfer_uv_reason_known = False
         self.transfer_uv_split_count = 0
+        self.unchanged_islands = Counter()
         self.error_code = 0
         self.error_stderr = ""
         self.error_messages = []
@@ -112,7 +111,6 @@ class UnwrapManager:
         self.exit_viewer = False
         self.viewer_done = False
         self._pack_output_objects = []
-        self._pack_topology = {}
         self._drawn_panel_state = None
         self._panel_drawn_at = 0.0
         self.session_started_at = time.monotonic()
@@ -486,11 +484,8 @@ class UnwrapManager:
             is_group = isinstance(item, Join)
             unwrap = item.finished[-1] if is_group else item
             try:
-                if is_group and len(item.finished) > 1:
-                    path, added_edges = item.finish()
-                else:
-                    path, added_edges = unwrap.output_path, unwrap.export.added_edges
-                self._import_and_finalize(unwrap, path, added_edges)
+                merged = merge_outputs(item.finished if is_group else [item])
+                self._import_and_finalize(unwrap, merged)
                 # without this undo push, a ctrl z mid-session discards the result
                 if self._running or self._queue or self.pieces_still_arriving:
                     bpy.ops.ed.undo_push(message="UVgami Unwrap")
@@ -516,10 +511,10 @@ class UnwrapManager:
             tag_redraw()
         self.record_result(unwrap, Result.FINISHED)
 
-    def _import_and_finalize(self, unwrap, path, added_edges):
+    def _import_and_finalize(self, unwrap, merged):
         props = self.props
 
-        output = import_obj(path, f"{unwrap.input_name}_unwrapped")
+        output = mesh_object(f"{unwrap.input_name}_unwrapped", merged.mesh)
         export = unwrap.export
         pieces = unwrap.join_job.finished if unwrap.join_job is not None else [unwrap]
 
@@ -538,7 +533,7 @@ class UnwrapManager:
         self._restore_face_data(pieces, output, "use_smooth", "face_smooth")
         self._restore_overrides(pieces, output)
         if unwrap.transfer_uvs_job is not None:
-            self._restore_painted_faces(pieces, output)
+            self._restore_no_seams_faces(pieces, output)
         add_shading_modifiers(output, export.shading_modifiers)
 
         preserve_job = next(
@@ -546,7 +541,7 @@ class UnwrapManager:
             None,
         )
         if preserve_job is not None:
-            preserve_job.finish(output, added_edges)
+            preserve_job.finish(output, merged)
 
         if unwrap.hide_job is not None:
             unwrap.hide_job.finish()
@@ -555,15 +550,10 @@ class UnwrapManager:
         if symmetrize_job is not None:
             symmetric = numpy.concatenate(
                 [
-                    numpy.full(piece.export.vertex_count, piece.symmetric)
-                    for piece in pieces
+                    numpy.full(vertex_count, piece.symmetric)
+                    for piece, vertex_count in zip(pieces, merged.vertex_counts)
                 ]
             )
-            if len(symmetric) != len(output.data.vertices):
-                raise RuntimeError(
-                    f"the output has {len(output.data.vertices)} vertices"
-                    f" for {len(symmetric)} exported"
-                )
             symmetrize_job.finish(output, unwrap.matrix, symmetric)
 
         if any(piece.preseeded for piece in pieces):
@@ -579,20 +569,17 @@ class UnwrapManager:
                     start = stop
                 if start != face_count:
                     ranges = [(0, face_count)]
-            faces = face_vertices(output.data)
-            finish_hard_surface(output, faces, ranges)
-            self._pack_topology[output] = (faces, faces_by_edge(faces))
+            finish_hard_surface(output, ranges)
 
         if props.pack_after_unwrap:
             self._pack_output_objects.append(output)
 
-        self._restore_vertex_groups(pieces, output)
+        self._restore_vertex_groups(pieces, output, merged)
 
         # vertex groups restore by index, and the weld renumbers vertices
         weld_job = unwrap.segment_weld_job
         if weld_job is not None and unwrap.transfer_uvs_job is None:
             weld_job.finish(output)
-            self._pack_topology.pop(output, None)
 
         if unwrap.copy_modifiers_job is not None:
             unwrap.copy_modifiers_job.finish(output)
@@ -608,7 +595,6 @@ class UnwrapManager:
             missing_pieces = group is not None and len(group.finished) < group.expected
             if missing_pieces and not job.allows_missing_pieces:
                 failed = group.expected - len(group.finished)
-                self.transfer_uv_reason_known = True
                 report = TransferReport(
                     applied=False,
                     split_count=0,
@@ -636,6 +622,8 @@ class UnwrapManager:
         input_mesh = job.input_mesh
         if report.applied:
             self.transfer_uv_split_count += report.split_count
+            if report.unchanged:
+                self.unchanged_islands[job.unchanged_summary] += 1
             if pack_index is not None and job.repack_input:
                 self._pack_output_objects[pack_index] = input_mesh
             replacement = job.replacement
@@ -650,8 +638,6 @@ class UnwrapManager:
                 input_mesh.hide_set(True)
             self.transfer_uv_failed = True
             self.transfer_uv_fail_detail = report.detail
-            if report.reason == AMBIGUOUS_GEOMETRY:
-                self.transfer_uv_reason_known = True
             logger.add_error(f"UV transfer failed ({report.detail}), keeping output")
             if not check_exists(output):
                 return
@@ -668,7 +654,6 @@ class UnwrapManager:
             ):
                 self.cancel_transfer(entry)
                 self.transfer_uv_failed = True
-                self.transfer_uv_reason_known = True
                 self.transfer_uv_fail_detail = f"{entry.name} timed out"
                 continue
             try:
@@ -720,31 +705,36 @@ class UnwrapManager:
             )
             attribute.data.foreach_set("value", values)
 
-    def _restore_painted_faces(self, pieces, output):
-        painted = numpy.concatenate([piece.export.painted_faces for piece in pieces])
-        if not painted.any():
+    def _restore_no_seams_faces(self, pieces, output):
+        no_seams = numpy.concatenate([piece.export.no_seams_faces for piece in pieces])
+        if not no_seams.any():
             return
-        if len(painted) != len(output.data.polygons):
+        if len(no_seams) != len(output.data.polygons):
             raise RuntimeError(
                 f"the output has {len(output.data.polygons)} faces"
-                f" for {len(painted)} exported"
+                f" for {len(no_seams)} exported"
             )
-        write_painted_faces(output.data, painted)
+        write_no_seams_faces(output.data, no_seams)
 
-    def _restore_vertex_groups(self, pieces, output):
+    def _restore_vertex_groups(self, pieces, output, merged):
         combined = {}
         offset = 0
-        for piece in pieces:
+        for piece, vertex_count in zip(pieces, merged.vertex_counts):
             for name, (indices, weights) in piece.export.vertex_groups.items():
                 combined.setdefault(name, []).append((indices + offset, weights))
-            offset += piece.export.vertex_count
+            offset += vertex_count
 
+        unsplit_vertex_of = numpy.array(merged.unsplit_vertex_of, dtype=numpy.int64)
         vertex_count = len(output.data.vertices)
         for name, parts in combined.items():
             indices = numpy.concatenate([indices for indices, _ in parts])
             weights = numpy.concatenate([weights for _, weights in parts])
             inside = indices < vertex_count
-            indices, weights = indices[inside], weights[inside]
+            weight_of_vertex = numpy.full(vertex_count, numpy.nan)
+            weight_of_vertex[indices[inside]] = weights[inside]
+            weight_of_vertex = weight_of_vertex[unsplit_vertex_of]
+            indices = numpy.flatnonzero(~numpy.isnan(weight_of_vertex))
+            weights = weight_of_vertex[indices]
             # group.add calls per vertex are slow on a dense mesh
             order = numpy.argsort(weights, kind="stable")
             values, starts = numpy.unique(weights[order], return_index=True)
@@ -765,17 +755,26 @@ class UnwrapManager:
         if exit_code >= 2**31:
             exit_code -= 2**32
 
+        # optcuts exits 114 when a nocut relax gets a map that folds or overlaps itself
+        relax_failed = exit_code == 114
+        if relax_failed and unwrap.unwrap_if_relax_fails is not None:
+            self.remove_unwrap(unwrap)
+            unwrap.release_engine()
+            unwrap.cleanup()
+            self.add(unwrap.unwrap_if_relax_fails)
+            return
+
+        tail = unwrap.get_stderr_tail()
+        if tail:
+            print(f"UVgami engine stderr (exit {exit_code}):")
+            for line in tail:
+                print(line)
+        last = last_meaningful_line(tail)
         described = self.engine.describe_failure(exit_code)
         if described is None:
             self.error_code = exit_code
-            tail = unwrap.get_stderr_tail()
-            last = last_meaningful_line(tail)
             if last:
                 self.error_stderr = last
-            if tail:
-                print(f"UVgami engine stderr (exit {exit_code}):")
-                for line in tail:
-                    print(line)
             message = f"Unknown Engine Error ({exit_code})"
             logger.add_error(self._move_to_invalid_log_line(unwrap, message))
         else:
@@ -785,7 +784,6 @@ class UnwrapManager:
                 logger.add_error(f"{logged} (exit {exit_code})")
             else:
                 # one exit code can cover several causes
-                last = last_meaningful_line(unwrap.get_stderr_tail())
                 self.error_messages.append(f"{message} ({last})" if last else message)
 
         self.record_result(unwrap, Result.INVALID)
@@ -827,10 +825,10 @@ class UnwrapManager:
             ]
             if valid_objects:
                 if props.combine_uvs:
-                    pack_objects(valid_objects, props, self._pack_topology)
+                    pack_objects(valid_objects, props)
                 else:
                     for obj in valid_objects:
-                        pack_objects([obj], props, self._pack_topology)
+                        pack_objects([obj], props)
 
         counts = self._result_counts()
         bpy.ops.ed.undo_push(message="UVgami Unwrap")
@@ -850,7 +848,17 @@ class UnwrapManager:
 
             finished, invalid = counts[Result.FINISHED], counts[Result.INVALID]
             cancelled, stopped = counts[Result.CANCELLED], counts[Result.STOPPED]
-            if finished and invalid:
+            all_unchanged = (
+                len(self.unchanged_islands) == 1
+                and sum(self.unchanged_islands.values()) == finished
+                and not (invalid or stopped or cancelled or had_error)
+            )
+            if all_unchanged:
+                (summary,) = self.unchanged_islands
+                lines.append(
+                    summary.heading_one if finished == 1 else summary.heading_many
+                )
+            elif finished and invalid:
                 lines.append(f"{invalid} of {finished + invalid} parts failed")
             elif finished and stopped:
                 lines.append(f"{stopped} of {finished + stopped} parts stopped")
@@ -863,6 +871,11 @@ class UnwrapManager:
             else:
                 lines.append("UV unwrap failed")
 
+            if not all_unchanged:
+                for summary, count in self.unchanged_islands.items():
+                    note = summary.note_many.format(count=count)
+                    lines.append(summary.note_one if count == 1 else note)
+
             if invalid:
                 logger.add_error("Some meshes failed to unwrap")
             if finished and cancelled:
@@ -873,10 +886,7 @@ class UnwrapManager:
 
             if self.transfer_uv_failed:
                 detail = self.transfer_uv_fail_detail or "unknown reason"
-                line = f"UV transfer failed: {detail}."
-                if not self.transfer_uv_reason_known:
-                    line += " This can happen with cuts or symmetry enabled."
-                lines.append(line)
+                lines.append(f"UV transfer failed: {detail}.")
 
             if self.transfer_uv_split_count > 0:
                 count = self.transfer_uv_split_count
@@ -905,7 +915,7 @@ class UnwrapManager:
     def _show_status(self):
         text = f"UVgami: {self.summary[0]}"
         if self.summary_failed:
-            set_status(f"{text}", "ERROR")
+            set_status(text, "ERROR")
         else:
             set_status(text)
             bpy.app.timers.register(
@@ -918,18 +928,16 @@ class UnwrapManager:
         set_status(None)
 
     def drop_preparing(self, entry):
-        # end_session can clear the list before this call
-        if entry in self.preparing:
-            self.preparing.remove(entry)
+        self.preparing.remove(entry)
 
     def finished_adding(self):
-        # builder timers can call this after end_session sets the count to 0
-        self.pieces_still_arriving = max(0, self.pieces_still_arriving - 1)
+        self.pieces_still_arriving -= 1
 
     def end_session(self):
         # imported here because viewer imports the manager
         from .viewer import stop_viewer_draw
 
+        self.session_number += 1
         for entry in list(self.preparing):
             entry.cancel()
         # file loads remove the builder timers that clear these
@@ -958,7 +966,6 @@ class UnwrapManager:
         self.is_viewer_active = False
         self.is_active = False
         self._pack_output_objects.clear()
-        self._pack_topology.clear()
         for path in get_io_dir_paths():
             clear_io_dir(path)
         tag_redraw()

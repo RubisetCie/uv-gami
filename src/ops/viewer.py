@@ -13,8 +13,6 @@ from .stop import group_targets, piece_target
 
 VIEWER_WORKSPACE = "UVgami Viewer"
 
-CYCLE_KEYS = {"RIGHT_ARROW": 1, "LEFT_ARROW": -1}
-
 
 def _trim_to_uv(window):
     screen = window.screen
@@ -57,6 +55,9 @@ def _draw_viewer_status(header, context):
         ],
         context,
     )
+
+
+CYCLE_KEYS = {"RIGHT_ARROW": 1, "LEFT_ARROW": -1}
 
 
 class UVGAMI_OT_view_unwrap(bpy.types.Operator):
@@ -114,7 +115,7 @@ class UVGAMI_OT_view_unwrap(bpy.types.Operator):
             manager.current_viewer.viewing = False
         manager.viewer_done = False
         clear_snapshot()
-        load_input_mesh(unwrap.path)
+        load_input_mesh(unwrap.path, keeps_quads=unwrap.preserve_job is not None)
         manager.current_viewer = unwrap
         unwrap.viewing = True
         tag_redraw(("WINDOW",))

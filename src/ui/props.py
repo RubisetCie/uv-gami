@@ -5,40 +5,24 @@ import bpy
 
 from ..engines import ENGINES, active_engine, installed_engines
 from ..engines.optcuts.install import PROXY_MODE_DEFAULT
+from ..guides import SEAM_RESTRICTIONS_GROUP
 from ..utils.paths import get_addon_id
 from ..utils.ui import is_non_default, only_active
 
-UNWRAP_TIMEOUT_DEFAULT_MINUTES = 60
-
-# blender requires a dynamic enum's item strings to stay referenced
-_ENGINE_ITEMS = {
-    engine.id: (engine.id, engine.label, engine.description, engine.enum_value)
-    for engine in ENGINES.values()
-}
-
-
-# blender prints a warning on every redraw when an enum has no items
-NO_ENGINE_ITEM = ("NONE", "No engine installed", "", 0)
-
-PRIORITY_LABELS = {
-    "LESS_STRETCH": "Less Stretch",
-    "BALANCED": "Balanced",
-    "FEWER_SEAMS": "Fewer Seams",
-}
-
-
 IconAndLabel = namedtuple("IconAndLabel", "icon label")
 
+WEIGHTS_SETTING = "weights"
+
 SETTING_ICONS_AND_LABELS = {
-    "priority": IconAndLabel("SOLO_OFF", "Priority"),
-    "split_regions": IconAndLabel("MOD_EXPLODE", "Segmentation"),
-    "import_uvs": IconAndLabel("IMPORT", "Import UVs"),
-    "use_weights": IconAndLabel("MOD_VERTEX_WEIGHT", "Weights"),
-    "proxy_mode": IconAndLabel("MOD_DECIM", "Proxy"),
+    "priority": IconAndLabel("priority", "Priority"),
+    "split_regions": IconAndLabel("regions", "Segmentation"),
+    "import_uvs": IconAndLabel("import-uvs", "Import UVs"),
+    WEIGHTS_SETTING: IconAndLabel("seam-restrictions", "Weights"),
+    "proxy_mode": IconAndLabel("proxy", "Proxy"),
     "stack_similar": IconAndLabel("LINKED", "Stack Similar"),
-    "symmetry": IconAndLabel("MOD_MIRROR", "Symmetry"),
+    "symmetry": IconAndLabel("symmetry", "Symmetry"),
     "unwrap_timeout": IconAndLabel("TIME", "Timeout"),
-    "keep_quads": IconAndLabel("MOD_TRIANGULATE", "Keep Quads"),
+    "keep_quads": IconAndLabel("keep-quads", "Keep Quads"),
     "transfer_uvs": IconAndLabel("MOD_DATA_TRANSFER", "Transfer UVs"),
     "material_seams": IconAndLabel("MATERIAL", "Material Seams"),
 }
@@ -47,6 +31,13 @@ SETTING_ICONS_AND_LABELS = {
 def _setting_entry(props, path, *, supported):
     icon, label = SETTING_ICONS_AND_LABELS[path]
     return icon, label, path, supported and is_non_default(props, path)
+
+
+PRIORITY_LABELS = {
+    "LESS_STRETCH": "Less Stretch",
+    "BALANCED": "Balanced",
+    "FEWER_SEAMS": "Fewer Seams",
+}
 
 
 def _priority_entry(props):
@@ -58,17 +49,22 @@ def _priority_entry(props):
     )
 
 
-def unwrap_settings(props):
+def unwrap_settings(props, objects):
     engine = active_engine(props.engine)
     import_uvs_shown = engine.supports_import_uvs and not engine.import_uvs_ignored(
         props
     )
+    painted = any(SEAM_RESTRICTIONS_GROUP in obj.vertex_groups for obj in objects)
     return engine.active_settings(props) + only_active(
         (
             _priority_entry(props),
             _setting_entry(props, "split_regions", supported=engine.supports_regions),
             _setting_entry(props, "import_uvs", supported=import_uvs_shown),
-            _setting_entry(props, "use_weights", supported=engine.supports_weights),
+            (
+                *SETTING_ICONS_AND_LABELS[WEIGHTS_SETTING],
+                WEIGHTS_SETTING,
+                engine.supports_guided and painted,
+            ),
             _setting_entry(props, "proxy_mode", supported=engine.supports_proxy),
             _setting_entry(props, "stack_similar", supported=True),
             _setting_entry(props, "symmetry", supported=True),
@@ -106,6 +102,15 @@ def fix_settings(props):
     )
 
 
+# blender requires a dynamic enum's item strings to stay referenced
+_ENGINE_ITEMS = {
+    engine.id: (engine.id, engine.label, engine.description, engine.enum_value)
+    for engine in ENGINES.values()
+}
+# blender prints a warning on every redraw when an enum has no items
+NO_ENGINE_ITEM = ("NONE", "No engine installed", "", 0)
+
+
 def _engine_items(self, context):
     installed = installed_engines()
     if not installed:
@@ -125,6 +130,9 @@ def _engine_set(self, value):
     self["engine"] = value
 
 
+UNWRAP_TIMEOUT_DEFAULT_MINUTES = 60
+
+
 class UVGAMI_PG_properties(bpy.types.PropertyGroup):
     engine: bpy.props.EnumProperty(
         name="Engine",
@@ -140,7 +148,7 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
             (
                 "LESS_STRETCH",
                 "Less Stretch",
-                "Lowest stretching, most seams. Slowest",
+                "Least stretching, but the most seams and the slowest unwrap",
             ),
             ("BALANCED", "Balanced", "Low stretching with moderate seams"),
             ("FEWER_SEAMS", "Fewer Seams", "Fewest seams, with visible stretching"),
@@ -149,7 +157,7 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
     )
     split_regions: bpy.props.BoolProperty(
         name="",
-        description="Split each Organic part into regions that are unwrapped separately",
+        description="Split each part into regions that are unwrapped separately",
         default=True,
     )
     import_uvs: bpy.props.BoolProperty(
@@ -192,8 +200,8 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
     proxy_mode: bpy.props.EnumProperty(
         name="Proxy",
         description=(
-            "Unwrap a low poly copy, then transfer the seams to the original."
-            " Much faster for high poly meshes"
+            "Unwrap a low poly copy and transfer its seams to the original,"
+            " which is much faster on high poly meshes"
         ),
         items=(
             (
@@ -205,9 +213,6 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
             ("OFF", "Off", "Unwrap every part at full resolution"),
         ),
         default=PROXY_MODE_DEFAULT,
-    )
-    use_weights: bpy.props.BoolProperty(
-        name="", description="Use the painted weights to change the unwrap"
     )
     # weight_mode: bpy.props.EnumProperty(
     #     name="Mode",
@@ -223,15 +228,6 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
     #     ),
     #     default="SEAMS",
     # )
-    weight_value: bpy.props.IntProperty(
-        name="",
-        description=(
-            "Higher values mean fewer seams on the painted faces and a slower unwrap"
-        ),
-        min=1,
-        max=5,
-        default=3,
-    )
     symmetry: bpy.props.BoolProperty(
         name="Symmetry",
         description="Mirror the UV map on symmetrical meshes",
@@ -315,11 +311,6 @@ class UVGAMI_PG_properties(bpy.types.PropertyGroup):
         ),
         default=False,
     )
-
-    @property
-    def avoid_seams(self):
-        return self.use_weights
-        # return self.use_weights and self.weight_mode == "SEAMS"
 
     # @property
     # def reduce_stretching(self):

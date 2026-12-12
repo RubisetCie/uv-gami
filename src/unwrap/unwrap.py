@@ -18,7 +18,6 @@ ExportData = collections.namedtuple(
     "ExportData",
     [
         "origin",
-        "vertex_count",
         "materials",
         "added_edges",
         "material_indices",
@@ -26,7 +25,7 @@ ExportData = collections.namedtuple(
         "face_smooth",
         "shading_modifiers",
         "overrides",
-        "painted_faces",
+        "no_seams_faces",
     ],
     defaults=((), (), (), {}, (), (), {}, ()),
 )
@@ -45,6 +44,7 @@ class Unwrap:
         transfer_uvs_job=None,
         segment_weld_job=None,
         copy_modifiers_job=None,
+        unwrap_if_relax_fails=None,
         preseeded: bool = False,
         symmetric: bool = False,
         had_preparation: bool = False,
@@ -67,6 +67,7 @@ class Unwrap:
         self.transfer_uvs_job = transfer_uvs_job
         self.segment_weld_job = segment_weld_job
         self.copy_modifiers_job = copy_modifiers_job
+        self.unwrap_if_relax_fails = unwrap_if_relax_fails
 
         self.copy_of = None
         self.copy_matrix = None
@@ -89,8 +90,8 @@ class Unwrap:
         self.batch_process = None
         self.viewing = False
         self.progress_data = collections.deque()
-        self.uv_co = collections.deque()
-        self.uv_indices = collections.deque()
+        self.uv_co = None
+        self.uv_indices = None
         self.is_uv_data_ready = False
         self.is_stopped = False
         self.progress_changed_at = None
@@ -153,13 +154,6 @@ class Unwrap:
         self.stop_process()
         if self.process is None:
             return
-        # without this a model with many pieces runs out of open files
-        try:
-            self.process.stdin.close()
-        except OSError:
-            # stdin.close() raises on an exited engine but still closes stdin
-            pass
-        self.process.wait()
         self._engine_process.close()
 
     def get_stderr_tail(self):
@@ -222,11 +216,9 @@ class Unwrap:
     def update_viewer(self):
         manager.engine.request_snapshot(self.process)
         if self.is_uv_data_ready:
-            uvs = list(self.uv_co)
-            triangles = list(self.uv_indices)
             self.is_uv_data_ready = False
-            if uvs and triangles:
-                set_snapshot(uvs, triangles)
+            if len(self.uv_co) and len(self.uv_indices):
+                set_snapshot(self.uv_co, self.uv_indices)
                 tag_redraw(("WINDOW",))
 
     def cleanup(self):

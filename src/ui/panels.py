@@ -1,24 +1,26 @@
 import bpy
 
 from ..engines import ENGINES, active_engine, installed_engines
-from ..no_bpy import SURFACE_MODE_CODES
+from ..ops.guides import is_draw_active
 from ..ops.plan import draw_unwrap_and_plan
-from ..part_overrides import KEEP_ATTRIBUTE, SURFACE_MODE_ATTRIBUTE, face_values
 from ..unwrap.job import Result
 from ..unwrap.logger import logger
 from ..unwrap.manager import manager
+from ..utils.custom_icons import icon_keywords
 from ..utils.paths import read_manifest
 from ..utils.ui import draw_active
-from .props import SETTING_ICONS_AND_LABELS, fix_settings, unwrap_settings
+from .props import (
+    SETTING_ICONS_AND_LABELS,
+    WEIGHTS_SETTING,
+    fix_settings,
+    unwrap_settings,
+)
 
 
 class EnginePanel:
     @classmethod
     def poll(cls, context):
         return bool(installed_engines())
-
-
-ICON_BUTTON_SPLIT = 0.85
 
 
 SUCCESS_ICON = "COLORSET_03_VEC"
@@ -200,7 +202,7 @@ def _draw_piece_buttons(row, item):
 
 def _setting_label(layout, path):
     icon, label = SETTING_ICONS_AND_LABELS[path]
-    layout.label(icon=icon, text=label)
+    layout.label(text=label, **icon_keywords(icon))
 
 
 class UVGAMI_PT_main(bpy.types.Panel):
@@ -215,7 +217,9 @@ class UVGAMI_PT_main(bpy.types.Panel):
         self.layout.label(text=read_manifest()["name"])
         if active_engine(props.engine) is None:
             return
-        draw_active(self.layout, unwrap_settings(props), context)
+        draw_active(
+            self.layout, unwrap_settings(props, context.selected_objects), context
+        )
 
     def draw(self, context):
         props = context.scene.uvgami
@@ -230,7 +234,7 @@ class UVGAMI_PT_main(bpy.types.Panel):
             if candidate.is_available():
                 candidate.draw_update_notice(box)
 
-        draw_unwrap_and_plan(box, engine)
+        draw_unwrap_and_plan(box)
 
         if not manager.in_uv_editor:
             draw_summary(box)
@@ -270,9 +274,8 @@ class UVGAMI_PT_speed(EnginePanel, bpy.types.Panel):
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "Edit"
-    bl_parent_id = "UVGAMI_PT_main"
+    bl_parent_id = "UVGAMI_PT_advanced"
     bl_options = {"DEFAULT_CLOSED"}
-    bl_order = 2
 
     def draw(self, context):
         box = self.layout.box()
@@ -291,75 +294,6 @@ class UVGAMI_PT_speed(EnginePanel, bpy.types.Panel):
         draw_timeout(box, props)
 
 
-class UVGAMI_PT_weights(bpy.types.Panel):
-    bl_label = "Weights"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Edit"
-    bl_parent_id = "UVGAMI_PT_main"
-    bl_options = {"DEFAULT_CLOSED"}
-    bl_order = 1
-
-    @classmethod
-    def poll(cls, context):
-        engine = active_engine(context.scene.uvgami.engine)
-        return engine is not None and engine.supports_weights
-
-    def draw_header(self, context):
-        self.layout.prop(context.scene.uvgami, "use_weights")
-
-    def draw(self, context):
-        props = context.scene.uvgami
-        layout = self.layout
-        # # proxy mode never unwraps the original
-        # engine = active_engine(props.engine)
-        # stretch_ignored = engine.uses_proxy(props) and props.reduce_stretching
-        layout.active = props.use_weights
-        # layout.active = props.use_weights and not stretch_ignored
-        box = layout.box()
-
-        row = box.row()
-        row.scale_y = 1.5
-        row.operator("uvgami.draw_guides", icon="GREASEPENCIL")
-
-        row = box.row()
-        row.scale_y = 1.5
-        row.operator("uvgami.clear_draw", icon="TRASH")
-        row.operator("uvgami.exit_draw", icon="PANEL_CLOSE")
-
-        if active_engine(props.engine).supports_painted_islands:
-            return
-        row = box.row()
-        # weight_value only sets optcuts' -s seam avoidance flag
-        row.active = props.avoid_seams
-        row.label(text="Strength", icon="MOD_VERTEX_WEIGHT")
-        row.prop(props, "weight_value", slider=True)
-
-        # box.row().prop(props, "weight_mode", expand=True)
-
-        # generate = box.box()
-        # row = generate.row()
-        # row.label(text="Generate", icon="SHADERFX")
-        # row = generate.row()
-        # row.operator("uvgami.seed_restrictions", text="From View").mode = "VIEW"
-        # row.operator("uvgami.seed_restrictions", text="Crevices").mode = "CREVICES"
-        # row.operator("uvgami.seed_restrictions", text="Both").mode = "BOTH"
-
-
-def _no_organic_parts(context, engine, props):
-    if engine.unset_surface_mode(props) != "HARD":
-        return False
-    organic = SURFACE_MODE_CODES["ORGANIC"]
-    for obj in context.selected_objects:
-        if obj.type != "MESH":
-            continue
-        modes = face_values(obj.data, SURFACE_MODE_ATTRIBUTE)
-        kept = face_values(obj.data, KEEP_ATTRIBUTE) != 0
-        if ((modes == organic) & ~kept).any():
-            return False
-    return True
-
-
 class UVGAMI_PT_advanced(EnginePanel, bpy.types.Panel):
     bl_label = "Advanced"
     bl_space_type = "VIEW_3D"
@@ -373,6 +307,24 @@ class UVGAMI_PT_advanced(EnginePanel, bpy.types.Panel):
         props = context.scene.uvgami
         engine = active_engine(props.engine)
         box = self.layout.box()
+
+        if engine.supports_guided:
+            row = box.row()
+            row.scale_y = 1.5
+            row.operator(
+                "uvgami.draw_guides",
+                depress=is_draw_active(),
+                **icon_keywords(SETTING_ICONS_AND_LABELS[WEIGHTS_SETTING].icon),
+            )
+            # box.row().prop(props, "weight_mode", expand=True)
+
+            # generate = box.box()
+            # row = generate.row()
+            # row.label(text="Generate", icon="SHADERFX")
+            # row = generate.row()
+            # row.operator("uvgami.seed_restrictions", text="From View").mode = "VIEW"
+            # row.operator("uvgami.seed_restrictions", text="Crevices").mode = "CREVICES"
+            # row.operator("uvgami.seed_restrictions", text="Both").mode = "BOTH"
 
         if engine.supports_import_uvs:
             split = box.split(factor=0.7)
@@ -395,9 +347,8 @@ class UVGAMI_PT_advanced(EnginePanel, bpy.types.Panel):
             split.prop(props, "material_seams")
 
         if engine.supports_regions:
-            no_organic_parts = _no_organic_parts(context, engine, props)
             split = box.split(factor=0.7)
-            split.active = not engine.uses_import_uvs(props) and not no_organic_parts
+            split.active = not engine.uses_import_uvs(props)
             _setting_label(split, "split_regions")
             split.prop(props, "split_regions")
 
@@ -414,6 +365,9 @@ class UVGAMI_PT_advanced(EnginePanel, bpy.types.Panel):
             # weld = box.row()
             # weld.active = engine.uses_symmetry(props) and engine.supports_plane_glue
             # weld.prop(props, "sym_weld")
+
+
+ICON_BUTTON_SPLIT = 0.85
 
 
 class UVGAMI_PT_grid(EnginePanel, bpy.types.Panel):
@@ -474,9 +428,10 @@ class UVGAMI_PT_island_uv(bpy.types.Panel):
         row.label(text="Island Operators", icon="GROUP_UVS")
         column = island.column()
         column.scale_y = 1.5
-        column.operator("uvgami.unwrap_island", icon="UV")
-        column.operator("uvgami.relax_island", icon="UV_VERTEXSEL")
-        column.operator("uvgami.combine_islands", icon="UV_ISLANDSEL")
+        column.operator("uvgami.unwrap_island", **icon_keywords("unwrap"))
+        column.operator("uvgami.relax_island", **icon_keywords("relax"))
+        if ENGINES["OPTCUTS"].supports_combine_islands:
+            column.operator("uvgami.combine_islands", **icon_keywords("combine"))
 
         area = box.box()
         row = area.row()
@@ -484,8 +439,8 @@ class UVGAMI_PT_island_uv(bpy.types.Panel):
         row.label(text="Area Operators", icon="FACESEL")
         column = area.column()
         column.scale_y = 1.5
-        column.operator("uvgami.unwrap_area", icon="UV_FACESEL")
-        column.operator("uvgami.relax_area", icon="UV_VERTEXSEL")
+        column.operator("uvgami.unwrap_area", **icon_keywords("unwrap"))
+        column.operator("uvgami.relax_area", **icon_keywords("relax"))
         row = area.row()
         row.label(icon="PROP_ON", text="Expand Area")
         row.prop(props, "area_expand", text="")

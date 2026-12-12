@@ -1,6 +1,6 @@
+import subprocess
 from collections import namedtuple
 
-import bmesh
 import bpy
 import numpy
 
@@ -9,11 +9,12 @@ from ..no_bpy import (
     EngineError,
     faces_by_edge,
     fan_areas,
-    find_root,
     islands_from_uvs,
     signed_area,
     sorted_pair,
 )
+from ..no_bpy.mesh import faces_from_arrays
+from ..no_bpy.mesh_reads import loop_vertices_and_face_sizes
 from ..proxy import (
     ProxyIslandUVs,
     make_proxy,
@@ -22,23 +23,31 @@ from ..proxy import (
     values_carried_through,
 )
 from ..ui.props import describe_settings, fix_settings
-from ..unwrap.job import AreaUVs, IslandUVs
+from ..unwrap.job import AreaUVs, IslandTarget, IslandUVs
 from ..unwrap.logger import logger
 from ..unwrap.manager import manager
 from ..unwrap.unwrap import ExportData, Unwrap
-from ..utils.io import export_obj
+from ..utils.io import export_obj, obj_numeric_columns, parse_obj_faces
 from ..utils.mesh import (
     UV_ROUNDING_DIGITS,
     face_uvs,
-    face_vertices,
+    loop_uvs,
+    mesh_arrays,
     new_bmesh,
     set_bmesh,
     triangulate_mesh,
 )
-from ..utils.paths import unused_input_path
+from ..utils.paths import (
+    engine_output_path,
+    get_extension_dir_path,
+    unused_input_path,
+)
+from ..utils.uvgami_tools import tools_command
 
-IslandTarget = namedtuple("IslandTarget", "faces bbox area")
 AreaTargets = namedtuple("AreaTargets", "targets whole_islands hole_rings")
+UnchangedIslandSummary = namedtuple(
+    "UnchangedIslandSummary", ["heading_one", "heading_many", "note_one", "note_many"]
+)
 
 
 class FixError(Exception):
@@ -76,17 +85,16 @@ def selected_faces(mesh):
     return {face for face in selected if uv_select.data[face].value}
 
 
-def queue_fix(obj, job, name, path, vertex_count):
+def fix_unwrap(obj, job, name, path, *, unwrap_if_relax_fails=None):
     unwrap = Unwrap(
         name=name,
         input_name=name,
         path=path,
         transfer_uvs_job=job,
+        unwrap_if_relax_fails=unwrap_if_relax_fails,
     )
-    unwrap.export = ExportData(
-        origin=obj.matrix_world.translation.copy(), vertex_count=vertex_count
-    )
-    manager.add(unwrap)
+    unwrap.export = ExportData(origin=obj.matrix_world.translation.copy())
+    return unwrap
 
 
 def target_islands(obj):
@@ -97,10 +105,10 @@ def target_islands(obj):
     if not selected:
         raise FixError("Select the faces of the islands to fix")
 
-    faces = face_vertices(mesh)
+    corners, totals = loop_vertices_and_face_sizes(mesh)
     uvs = face_uvs(mesh)
     targets = []
-    for group in islands_from_uvs(faces, uvs, faces_by_edge(faces)):
+    for group in islands_from_uvs(corners, totals, loop_uvs(mesh)):
         if selected.isdisjoint(group):
             continue
         points = [uv for face in group for uv in uvs[face]]
@@ -155,8 +163,16 @@ def triangulate_recording_original_faces(temp):
     )
 
 
-def queue_island(obj, group, bbox, area, number, input_path, props):
-    temp, _ = face_subset_object(obj, group, "uvgami_island")
+IDENTICAL_UNWRAP = UnchangedIslandSummary(
+    heading_one="The unwrap result was identical",
+    heading_many="The unwrap results were identical",
+    note_one="The unwrap result was identical for 1 island",
+    note_many="The unwrap result was identical for {count} islands",
+)
+
+
+def island_unwrap(obj, island, number, input_path, props):
+    temp, _ = face_subset_object(obj, island.faces, "uvgami_island")
     original_face_of_triangle = triangulate_recording_original_faces(temp)
 
     proxied = props.proxy_mode != "OFF" and make_proxy(temp, proxy_trigger_faces(props))
@@ -164,21 +180,23 @@ def queue_island(obj, group, bbox, area, number, input_path, props):
     name = f"{obj.name}_island_{number}"
     path = unused_input_path(input_path, name, manager.claimed_paths())
     export_obj(temp, path, export_uv=False)
-    vertex_count = len(temp.data.vertices)
     remove_temp(temp)
 
     job = (
-        ProxyIslandUVs(obj, list(group), bbox, area)
+        ProxyIslandUVs(obj, island)
         if proxied
         else IslandUVs(
             obj,
-            list(group),
-            bbox,
-            area,
+            island,
             original_face_of_triangle=original_face_of_triangle,
+            unchanged_summary=IDENTICAL_UNWRAP,
         )
     )
-    queue_fix(obj, job, name, path, vertex_count)
+    return fix_unwrap(obj, job, name, path)
+
+
+def queue_island(obj, island, number, input_path, props):
+    manager.add(island_unwrap(obj, island, number, input_path, props))
 
 
 def edge_splits_uv(edge, uv_layer):
@@ -246,7 +264,16 @@ def island_copy(obj, group):
     return temp
 
 
-def queue_nocut(obj, temp, group, bbox, area, number, input_path):
+def queue_nocut(
+    obj,
+    temp,
+    island,
+    number,
+    input_path,
+    *,
+    unwrap_if_relax_fails=None,
+    unchanged_summary=None,
+):
     layer = temp.data.uv_layers.active
     total = 0.0
     for polygon in temp.data.polygons:
@@ -269,66 +296,64 @@ def queue_nocut(obj, temp, group, bbox, area, number, input_path):
     path = unused_input_path(input_path, name, manager.claimed_paths())
     export_obj(temp, path, export_uv=True)
     write_fixed_sidecar(path, [], nocut=True)
-    vertex_count = len(temp.data.vertices)
     remove_temp(temp)
 
     job = IslandUVs(
         obj,
-        list(group),
-        bbox,
-        area,
+        island,
         original_face_of_triangle=original_face_of_triangle,
         mirrored=mirrored,
+        unchanged_summary=unchanged_summary,
     )
-    queue_fix(obj, job, name, path, vertex_count)
-
-
-def queue_relax(obj, group, bbox, area, number, input_path, props):
-    queue_nocut(obj, island_copy(obj, group), group, bbox, area, number, input_path)
-
-
-def euler_characteristic(temp, cut_edges):
-    bm = new_bmesh(temp)
-    bm.edges.ensure_lookup_table()
-    bmesh.ops.split_edges(bm, edges=[bm.edges[index] for index in cut_edges])
-    characteristic = len(bm.verts) - len(bm.edges) + len(bm.faces)
-    bm.free()
-    return characteristic
-
-
-def weld_shared_seams(temp, island_of, island_count):
-    bm = new_bmesh(temp)
-    uv_layer = bm.loops.layers.uv.active
-    splits = []
-    seams = []
-    for edge in bm.edges:
-        if not edge_splits_uv(edge, uv_layer):
-            continue
-        splits.append(edge.index)
-        shared = len({island_of[face.index] for face in edge.link_faces}) > 1
-        edge.seam = not shared
-        if not shared:
-            seams.append(edge.index)
-    set_bmesh(bm, temp)
-
-    expected = euler_characteristic(temp, splits) - (island_count - 1)
-    if euler_characteristic(temp, seams) < expected:
-        raise FixError(
-            "The islands touch along more than one seam,"
-            " so they can't be one flat island"
+    manager.add(
+        fix_unwrap(
+            obj,
+            job,
+            name,
+            path,
+            unwrap_if_relax_fails=unwrap_if_relax_fails,
         )
+    )
 
 
-def islands_connected(mesh, targets):
-    parent = list(range(len(targets)))
-    edge_owner = {}
-    for i, target in enumerate(targets):
-        for face in target.faces:
-            for key in mesh.polygons[face].edge_keys:
-                j = edge_owner.setdefault(key, i)
-                if j != i:
-                    parent[find_root(parent, i)] = find_root(parent, j)
-    return len({find_root(parent, i) for i in range(len(targets))}) == 1
+ALREADY_RELAXED = UnchangedIslandSummary(
+    heading_one="The island is already fully relaxed",
+    heading_many="The islands are already fully relaxed",
+    note_one="1 island was already fully relaxed",
+    note_many="{count} islands were already fully relaxed",
+)
+
+
+def queue_relax(obj, island, number, input_path, props):
+    queue_nocut(
+        obj,
+        island_copy(obj, island.faces),
+        island,
+        number,
+        input_path,
+        unchanged_summary=ALREADY_RELAXED,
+    )
+
+
+def flatten_along_seams(temp, seams, engine, engine_ctx, path):
+    export_obj(temp, path, export_uv=False)
+    (path.parent / f"{path.stem}_seams").write_text(
+        "".join(f"{a} {b}\n" for a, b in seams.tolist())
+    )
+    result = subprocess.run(
+        [*engine.command_prefix(engine_ctx), "-flatten", "-i", str(path)],
+        capture_output=True,
+        text=True,
+        env=engine.build_env(engine_ctx),
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode != 0:
+        failure = engine.describe_failure(result.returncode)
+        message = failure.message if failure else "Unknown Engine Error"
+        raise FixError(f"{message} (exit {result.returncode})")
+    text = engine_output_path(path).read_text()
+    uvs = obj_numeric_columns(text, "vt", 2)[parse_obj_faces(text).loop_uv_indices]
+    temp.data.uv_layers.active.data.foreach_set("uv", uvs.ravel())
 
 
 def target_areas(obj, rings):
@@ -339,12 +364,13 @@ def target_areas(obj, rings):
     if not selected:
         raise FixError("Select the faces of the area to fix")
 
-    faces = face_vertices(mesh)
+    corners, totals = loop_vertices_and_face_sizes(mesh)
+    faces = faces_from_arrays(corners, totals)
     uvs = face_uvs(mesh)
     edges = faces_by_edge(faces)
     targets = []
     whole = ring_skipped = 0
-    for group in islands_from_uvs(faces, uvs, edges):
+    for group in islands_from_uvs(corners, totals, loop_uvs(mesh)):
         group_set = set(group)
         island_selected = selected & group_set
         if not island_selected:
@@ -531,7 +557,6 @@ def queue_area(obj, patch, border, number, input_path, *, nocut):
     export_obj(temp, path, export_uv=True)
     local = {vertex: index for index, vertex in enumerate(used)}
     write_fixed_sidecar(path, [local[vertex] for vertex in sorted(border)], nocut=nocut)
-    vertex_count = len(temp.data.vertices)
     remove_temp(temp)
 
     job = AreaUVs(
@@ -541,7 +566,7 @@ def queue_area(obj, patch, border, number, input_path, *, nocut):
         original_face_of_triangle=original_face_of_triangle,
         mirrored=mirrored,
     )
-    queue_fix(obj, job, name, path, vertex_count)
+    manager.add(fix_unwrap(obj, job, name, path))
 
 
 def optcuts_for_fixes():
@@ -608,16 +633,7 @@ class IslandOperator(FixOperatorMixin):
         targets = target_islands(obj)
 
         def queue_one(index, input_path):
-            target = targets[index]
-            self.queue_target(
-                obj,
-                target.faces,
-                target.bbox,
-                target.area,
-                index + 1,
-                input_path,
-                props,
-            )
+            self.queue_target(obj, targets[index], index + 1, input_path, props)
 
         queue_targets(engine, engine_ctx, obj, len(targets), queue_one)
         self.report({"INFO"}, f"{self.verb} {len(targets)} island(s)")
@@ -635,10 +651,7 @@ class UVGAMI_OT_unwrap_island(IslandOperator, bpy.types.Operator):
 class UVGAMI_OT_relax_island(IslandOperator, bpy.types.Operator):
     bl_idname = "uvgami.relax_island"
     bl_label = "Relax Island"
-    bl_description = (
-        "Relax the island under the selected faces to reduce stretching"
-        " without changing its seams"
-    )
+    bl_description = "Relax the selected islands to reduce stretching"
     queue_target = staticmethod(queue_relax)
     verb = "Relaxing"
 
@@ -648,58 +661,58 @@ class UVGAMI_OT_combine_islands(FixOperatorMixin, bpy.types.Operator):
     bl_label = "Combine Islands"
     bl_description = "Select a face on two islands to re-unwrap them as one island"
 
+    @classmethod
+    def poll(cls, context):
+        return super().poll(context) and ENGINES["OPTCUTS"].supports_combine_islands
+
     def queue_selection(self, obj, props, engine, engine_ctx):
         targets = target_islands(obj)
         if len(targets) < 2:
             raise FixError("Select faces on at least two islands")
-        if not islands_connected(obj.data, targets):
-            raise FixError(
-                "The selected islands don't touch, select a face on each island between them"
+
+        boxes = [target.bbox for target in targets]
+        combined = IslandTarget(
+            faces=sorted({face for target in targets for face in target.faces}),
+            bbox=(
+                min(box[0] for box in boxes),
+                min(box[1] for box in boxes),
+                max(box[2] for box in boxes),
+                max(box[3] for box in boxes),
+            ),
+            area=sum(target.area for target in targets),
+        )
+
+        # the lite build has no no_bpy.combine
+        from ..no_bpy.combine import combined_seams
+
+        def queue_one(index, input_path):
+            temp = island_copy(obj, combined.faces)
+            try:
+                seams = combined_seams(
+                    tools_command(),
+                    get_extension_dir_path() / "combine",
+                    mesh_arrays(temp.data),
+                    numpy.round(loop_uvs(temp.data), UV_ROUNDING_DIGITS),
+                )
+                path = unused_input_path(
+                    input_path, f"{obj.name}_combine", manager.claimed_paths()
+                )
+                flatten_along_seams(temp, seams, engine, engine_ctx, path)
+            except Exception:
+                remove_temp(temp)
+                raise
+            from_scratch = island_unwrap(obj, combined, index + 1, input_path, props)
+            queue_nocut(
+                obj,
+                temp,
+                combined,
+                index + 1,
+                input_path,
+                unwrap_if_relax_fails=from_scratch,
             )
 
-        group = sorted({face for target in targets for face in target.faces})
-        boxes = [target.bbox for target in targets]
-        bbox = (
-            min(box[0] for box in boxes),
-            min(box[1] for box in boxes),
-            max(box[2] for box in boxes),
-            max(box[3] for box in boxes),
-        )
-        area = sum(target.area for target in targets)
-
-        island_of = {
-            face: index for index, target in enumerate(targets) for face in target.faces
-        }
-        temp = island_copy(obj, group)
-        try:
-            weld_shared_seams(temp, [island_of[face] for face in group], len(targets))
-        except FixError:
-            remove_temp(temp)
-            raise
-        minimum_stretch_unwrap(temp, obj)
-        bm = new_bmesh(temp)
-        folded = bool(folded_faces(bm, bm.loops.layers.uv.active))
-        bm.free()
-
-        if folded:
-            # optcuts can't unfold a kept map
-            remove_temp(temp)
-
-            def queue_one(index, input_path):
-                queue_island(obj, group, bbox, area, index + 1, input_path, props)
-
-            message = "The combined island folds, unwrapping it from scratch instead"
-            level = "WARNING"
-        else:
-
-            def queue_one(index, input_path):
-                queue_nocut(obj, temp, group, bbox, area, index + 1, input_path)
-
-            message = f"Combining {len(targets)} islands"
-            level = "INFO"
-
         queue_targets(engine, engine_ctx, obj, 1, queue_one)
-        self.report({level}, message)
+        self.report({"INFO"}, f"Combining {len(targets)} islands")
         return {"FINISHED"}
 
 

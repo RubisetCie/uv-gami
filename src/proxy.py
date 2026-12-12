@@ -21,7 +21,7 @@ from .utils.mesh import (
     face_vertices,
     loop_vertices_and_face_sizes,
     new_bmesh,
-    painted_faces,
+    no_seams_faces,
     set_bmesh,
     set_loop_uvs,
     symmetric_faces,
@@ -345,7 +345,7 @@ def transfer_inputs(input_mesh, output):
         "matrix": numpy.array(output.matrix_world, dtype=numpy.float64),
         "faces": face_vertices(output_data),
         "corner_uvs": corner_uvs(output_data),
-        "painted_faces": painted_faces(output_data),
+        "no_seams_faces": no_seams_faces(output_data),
     }
     return dense, proxy
 
@@ -406,29 +406,27 @@ class ProxyCopyUVs(ProxyUVs):
 class ProxyIslandUVs(ProxyUVs):
     repack_input = False
 
-    def __init__(self, input_mesh, faces, bbox, area):
+    def __init__(self, input_mesh, island):
         super().__init__(input_mesh)
-        self.faces = faces
-        self.bbox = bbox
-        self.area = area
+        self.island = island
         self.original_vertices = []
 
     def _extract(self, target, output):
         dense, proxy = transfer_inputs(target, output)
-        dense, self.original_vertices = dense_subset(dense, self.faces)
+        dense, self.original_vertices = dense_subset(dense, self.island.faces)
         return dense, proxy
 
     def _apply(self, target, result):
         seams, uvs = result
         data = target.data
-        sizes = [data.polygons[face].loop_total for face in self.faces]
+        sizes = [data.polygons[face].loop_total for face in self.island.faces]
         polygons = [
             part.tolist() for part in numpy.split(uvs, numpy.cumsum(sizes)[:-1])
         ]
-        move = fit_uvs_keeping_area(polygons, self.area, self.bbox)
+        move = fit_uvs_keeping_area(polygons, self.island.area, self.island.bbox)
         apply_island_uvs_and_seams(
             data,
-            self.faces,
+            self.island.faces,
             numpy.array([move(uv) for points in polygons for uv in points]),
             island_edges_on_mesh(self.original_vertices.tolist(), seams),
         )

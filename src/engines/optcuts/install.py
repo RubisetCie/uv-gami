@@ -9,12 +9,12 @@ from ..binary_engine import (
 
 PROXY_MODE_DEFAULT = "AUTO"
 # must match the optcuts engine VERSION
-OPTCUTS_VERSION = "1.25.1"
-OPTCUTS_MINIMUM_VERSION = "1.23.0"
+OPTCUTS_VERSION = "1.27.0"
+OPTCUTS_MINIMUM_VERSION = "1.27.0"
 OPTCUTS_ARCHIVE_SHA256S = {
-    "windows": "94216a26842cfda4573c61d38f59f1a67a471df469d79b3a5694bf6c58da0389",
-    "linux": "5809927677afd7dbbf9cae6faf80a3f03caa81b7826f3c99a157dab2c28d37e5",
-    "macos-arm64": "28dcaa5d8f7d376b0d6d74fa6520e4513214443e28bdcc236bd2db315fb9cddc",
+    "windows": "db7b7894e198a6179ef3bce76281c388af98affd76294cdf800ba009e9731c24",
+    "linux": "2c88decba7c85e9f311f05bdfa61e9df55d2926eb1907a2af5c6d2efdcb3a4c7",
+    "macos-arm64": "885dbd0284304db6ed5d1e9f6ae7b6de4a94b103da96c63e6c5cecace57fc44b",
 }
 OPTCUTS = EngineRelease(
     "optcuts",
@@ -36,7 +36,8 @@ class OptcutsInstall(BinaryEngine):
     release = OPTCUTS
     supports_keep_quads = True
     supports_hard_surface = True
-    supports_painted_islands = True
+    supports_no_seams = True
+    supports_combine_islands = True
     keeps_plane_vertices_on_u_zero = True
     supports_regions = True
     supports_symmetry = True

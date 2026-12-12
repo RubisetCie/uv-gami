@@ -1,8 +1,8 @@
-![Banner](docs/img/readme/banner.jpg)
+![Banner](https://uvgami.com/demos/banner.jpg)
 
 Try it in your browser at [uvgami.com](https://uvgami.com)!
 
-![UVgami](docs/img/readme/demo.gif)
+![UVgami](https://uvgami.com/demos/demo.gif)
 
 ## Quickstart
 
@@ -15,23 +15,23 @@ Try it in your browser at [uvgami.com](https://uvgami.com)!
 
 There are [three](#engines) supported engines.
 
-![Elephant](docs/img/readme/elephant.jpg)
+![Elephant 1](https://uvgami.com/demos/elephant.jpg)
 
-![Elephant 2](docs/img/readme/elephant_seams.jpg)
+![Elephant 2](https://uvgami.com/demos/elephant_seams.jpg)
 
-![Seam Restrictions](docs/img/readme/elephant_weights.jpg)
+![Seam Restrictions](https://uvgami.com/demos/elephant_weights.jpg)
 
-![Ostrich](docs/img/readme/ostrich.jpg)
+![Ostrich](https://uvgami.com/demos/ostrich.jpg)
 
-![Rhino](docs/img/readme/rhino.jpg)
+![Rhino](https://uvgami.com/demos/rhino.jpg)
 
 ## Engines
 
 UVgami has three unwrapping engines, see the [docs](https://uvgami.com/docs/blender/#engines) for more info:
 
-- OptCuts (CPU): [OptCuts](https://github.com/liminchen/OptCuts) by Minchen Li et al. ([paper](https://www.cs.ubc.ca/labs/imager/tr/2018/OptCuts/))
+- OptCuts (CPU): [OptCuts](https://doi.org/10.1145/3272127.3275042) by Minchen Li et al.
 - xatlas (CPU): [xatlas](https://github.com/jpcy/xatlas) by Jonathan Young
-- PartUV (GPU): [PartUV](https://github.com/EricWang12/PartUV) by Zhaoning Wang et al. ([paper](https://arxiv.org/abs/2511.16659)). PartUV AI segmentation can't be used commercially (NVIDIA license)
+- PartUV (GPU): [PartUV](https://doi.org/10.1145/3757377.3763843) by Zhaoning Wang et al. PartUV AI segmentation can't be used commercially (NVIDIA license)
 
 ## License
 

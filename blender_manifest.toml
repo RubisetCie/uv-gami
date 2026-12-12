@@ -6,9 +6,9 @@ type = "add-on"
 license = ["SPDX:GPL-3.0-or-later"]
 copyright = ["2022-2026 Daniel Boxer"]
 
-id = "uvgami"
+id = "uvgami_main"
 name = "UV-Gami"
-version = "2.5.0"
+version = "2.6.0"
 blender_version_min = "4.3.0"
 platforms = ["windows-x64", "windows-arm64", "linux-x64", "macos-arm64"]
 tagline = "Automatic UV unwrapping"

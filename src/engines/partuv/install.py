@@ -15,12 +15,12 @@ from ..install_task import (
 from .paths import get_partfield_checkpoint_path, get_partuv_venv_path, get_uv_path
 
 # must match the partuv engine VERSION and partuv-partfield's pyproject.toml
-PARTUV_VERSION = "0.3.0"
-PARTUV_MINIMUM_VERSION = "0.2.0"
+PARTUV_VERSION = "0.4.0"
+PARTUV_MINIMUM_VERSION = "0.4.0"
 PARTUV_ARCHIVE_SHA256S = {
-    "windows": "21c612bb189c951512d0f0d530f8adb1a7697bac72b020a752f7b54c5852f001",
-    "linux": "c2f6d9168894f4938067127ac9a1d5cd005fa8864809c35f0d3ad2c251ced13a",
-    "macos-arm64": "313abe44358a5a7d857e96b955ba8910743d6f318625b490cec198c3b9601f0e",
+    "windows": "166512cbbc856e07005be505002f4f9049dc4e3fc3e5064b2d11bb5e6151925e",
+    "linux": "461cf0f8883bf759cce548ab45406fa82c8166fafe2ceaf707adbce4f9a5953e",
+    "macos-arm64": "f05b0b0b214bb1e61ccbf560e36cc91e444e4654d2bb4e0234e4f6b9adb7a6f9",
 }
 PARTUV = EngineRelease(
     "partuv",

@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU General Public License
 # along with UVgami. If not, see <https://www.gnu.org/licenses/>.
 
+import addon_utils
 import bpy
 
 from .src.engines import ENGINES
@@ -50,6 +51,7 @@ from .src.ops.plan import (
     UVGAMI_OT_set_part_keep_uvs,
     UVGAMI_OT_set_part_mode,
     UVGAMI_OT_stop_plan,
+    UVGAMI_PT_plan_part,
     stop_plan,
 )
 from .src.ops.start import UVGAMI_OT_start
@@ -69,13 +71,13 @@ from .src.ui.panels import (
     UVGAMI_PT_misc,
     UVGAMI_PT_pack,
     UVGAMI_PT_speed,
-    UVGAMI_PT_weights,
 )
 from .src.ui.props import (
     UVGAMI_AP_preferences,
     UVGAMI_PG_properties,
 )
 from .src.unwrap.manager import manager
+from .src.utils.custom_icons import load_custom_icons, unload_custom_icons
 
 engine_classes = tuple(
     dict.fromkeys(cls for engine in ENGINES.values() for cls in engine.classes)
@@ -113,13 +115,13 @@ classes = (
     UVGAMI_OT_open_logs,
     UVGAMI_PT_main,
     UVGAMI_PT_advanced,
-    UVGAMI_PT_weights,
     UVGAMI_PT_island_uv,
     UVGAMI_PT_island_settings,
     UVGAMI_PT_speed,
     UVGAMI_PT_misc,
     UVGAMI_PT_pack,
     UVGAMI_PT_grid,
+    UVGAMI_PT_plan_part,
     # engine groups must register before the main group that points to them
     *engine_classes,
     UVGAMI_PG_properties,
@@ -134,14 +136,33 @@ def _on_load_pre(*args):
     stop_plan()
 
 
+addon_keymaps = []
+
+
 def register():
+    # add-ons with the old uvgami id register the same classes and Scene.uvgami
+    for name in bpy.context.preferences.addons.keys():
+        is_old_id = name.startswith("bl_ext.") and name.endswith(".uvgami")
+        if is_old_id and name != __package__:
+            addon_utils.disable(name, default_set=True, refresh_handled=True)
+    load_custom_icons()
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.uvgami = bpy.props.PointerProperty(type=UVGAMI_PG_properties)
     bpy.app.handlers.load_pre.append(_on_load_pre)
+    # blender has no add-on keyconfig in background mode
+    keyconfig = bpy.context.window_manager.keyconfigs.addon
+    if keyconfig is not None:
+        keymap = keyconfig.keymaps.new(name="Weight Paint", space_type="EMPTY")
+        for operator, key in (("uvgami.clear_draw", "R"), ("uvgami.exit_draw", "ESC")):
+            item = keymap.keymap_items.new(operator, key, "PRESS")
+            addon_keymaps.append((keymap, item))
 
 
 def unregister():
+    for keymap, item in addon_keymaps:
+        keymap.keymap_items.remove(item)
+    addon_keymaps.clear()
     manager.shutdown()
     stop_plan()
     if _on_load_pre in bpy.app.handlers.load_pre:
@@ -149,3 +170,4 @@ def unregister():
     del bpy.types.Scene.uvgami
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
+    unload_custom_icons()

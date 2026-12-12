@@ -4,7 +4,7 @@ import bmesh
 import numpy
 from mathutils.kdtree import KDTree
 
-from .no_bpy.mesh import bounding_box_diagonal
+from .no_bpy.mesh import MeshArrays, bounding_box_diagonal
 from .no_bpy.segmentation import segment_job, stored_segment_job
 
 # from .no_bpy.segmentation import split_loop_job, split_region_job
@@ -27,6 +27,8 @@ REGION_ATTRIBUTE = "uvgami_region"
 BORDER_ATTRIBUTE = "uvgami_region_border"
 # the edges of loops Edit Regions split a fine region along
 LOOP_ATTRIBUTE = "uvgami_region_loop"
+# faces marked in Plan, a region is No Seams only when all its faces are marked
+NO_SEAMS_MARK_ATTRIBUTE = "uvgami_no_seams"
 
 StoredRegions = namedtuple("StoredRegions", "fine_labels border_edges")
 
@@ -71,8 +73,31 @@ def write_regions(mesh, fine_labels, border_flags, loop_flags):
     loops.data.foreach_set("value", loop_flags)
 
 
+def no_seams_marks(mesh):
+    marks = numpy.zeros(len(mesh.polygons), dtype=bool)
+    attribute = mesh.attributes.get(NO_SEAMS_MARK_ATTRIBUTE)
+    if attribute is not None:
+        attribute.data.foreach_get("value", marks)
+    return marks
+
+
+def write_no_seams_marks(mesh, marks):
+    attribute = mesh.attributes.get(NO_SEAMS_MARK_ATTRIBUTE)
+    if attribute is None:
+        if not marks.any():
+            return
+        attribute = mesh.attributes.new(NO_SEAMS_MARK_ATTRIBUTE, "BOOLEAN", "FACE")
+    attribute.data.foreach_set("value", marks)
+
+
 def clear_regions(mesh):
-    for name in (REGION_ATTRIBUTE, BORDER_ATTRIBUTE, LOOP_ATTRIBUTE):
+    names = (
+        REGION_ATTRIBUTE,
+        BORDER_ATTRIBUTE,
+        LOOP_ATTRIBUTE,
+        NO_SEAMS_MARK_ATTRIBUTE,
+    )
+    for name in names:
         attribute = mesh.attributes.get(name)
         if attribute is not None:
             mesh.attributes.remove(attribute)
@@ -87,8 +112,7 @@ def segment_work(
             stored_segment_job,
             segment_command,
             get_extension_dir_path() / "segment",
-            positions,
-            *loop_vertices_and_face_sizes(mesh),
+            MeshArrays(positions, *loop_vertices_and_face_sizes(mesh)),
             surface_modes(mesh, unset_mode),
             *stored,
         )
@@ -96,8 +120,7 @@ def segment_work(
         segment_job,
         segment_command,
         get_extension_dir_path() / "segment",
-        positions,
-        *loop_vertices_and_face_sizes(mesh),
+        MeshArrays(positions, *loop_vertices_and_face_sizes(mesh)),
         surface_modes(mesh, unset_mode),
         face_values(mesh, KEEP_ATTRIBUTE) != 0,
         fine_cut=fine_cut,

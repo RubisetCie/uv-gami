@@ -1,10 +1,12 @@
 import collections
 import itertools
+import shutil
 
 import numpy
 
 from .no_bpy.mesh import NEIGHBOR_CELLS, bounding_box_diagonal, transform_positions
 from .no_bpy.mesh_reads import loop_vertices_and_face_sizes, vertex_position_array
+from .unwrap.objfile import split_vertices_path
 
 MATCH_TOLERANCE = 1e-4
 
@@ -27,11 +29,6 @@ def rigid_fit(source, target):
 
 # duplicates coincide to float precision after pca alignment
 MATCH_CELL = 1e-4
-
-SPREAD_TOLERANCE = 1e-3
-
-# pca axes in a plane are arbitrary when their eigenvalues are closer than this
-DEGENERATE_GAP = 1e-2
 
 
 class _Piece:
@@ -107,6 +104,10 @@ def _plane_alignments(representative, piece, plane, unique, cell):
                 yield aligned
 
 
+# pca axes in a plane are arbitrary when their eigenvalues are closer than this
+DEGENERATE_GAP = 1e-2
+
+
 def _alignments(representative, piece, cell):
     scale = representative.spread[2]
     low_gap = (representative.spread[1] - representative.spread[0]) / scale
@@ -139,6 +140,9 @@ def _face_keys(totals, corners):
         )
         start += total
     return sorted(keys)
+
+
+SPREAD_TOLERANCE = 1e-3
 
 
 def _twin_matrix(representative, piece):
@@ -254,3 +258,6 @@ def write_twin_output(source_path, target_path, matrix):
         else:
             lines.append(line)
     target_path.write_text("".join(lines))
+    split_vertices = split_vertices_path(source_path)
+    if split_vertices.is_file():
+        shutil.copyfile(split_vertices, split_vertices_path(target_path))

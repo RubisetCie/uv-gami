@@ -8,7 +8,7 @@ from ...utils.io import print_stdin
 from ...utils.mesh import corner_uvs, material_indices
 from ...utils.ui import is_non_default, only_active
 from .. import EngineFailure
-from .flags import SPLIT_TARGETS, bound_and_weight_args
+from .flags import SPLIT_TARGETS, bound_args
 from .install import OptcutsInstall
 
 SEAM_BORDER_TURN_DEGREES = {"LESS_STRETCH": 45, "BALANCED": 66, "FEWER_SEAMS": 75}
@@ -16,8 +16,8 @@ SEAM_BORDER_TURN_DEGREES = {"LESS_STRETCH": 45, "BALANCED": 66, "FEWER_SEAMS": 7
 
 SURFACE_MODES = [
     ("AUTO", "Auto", "Organic or Hard Surface is chosen for each loose part"),
-    ("ORGANIC", "Organic", "Use for objects with smooth curves and irregular shapes"),
-    ("HARD", "Hard Surface", "Use for objects with hard edges or mechanical parts"),
+    ("ORGANIC", "Organic", "For smooth curved shapes like characters"),
+    ("HARD", "Hard Surface", "For objects with hard edges like machines"),
 ]
 SURFACE_MODE_LABELS = {mode: label for mode, label, _ in SURFACE_MODES}
 
@@ -25,7 +25,7 @@ SURFACE_MODE_LABELS = {mode: label for mode, label, _ in SURFACE_MODES}
 class UVGAMI_PG_optcuts(bpy.types.PropertyGroup):
     mode: bpy.props.EnumProperty(
         name="Mode",
-        description="Whether seams follow sharp features or are all placed by the engine",
+        description="Whether seams go on sharp edges or are all placed by the engine",
         items=SURFACE_MODES,
         default="AUTO",
     )
@@ -35,7 +35,7 @@ class OptcutsEngine(OptcutsInstall):
     id = "OPTCUTS"
     enum_value = 0
     label = "Optcuts"
-    description = "Default CPU engine. Highest quality but can be slow"
+    description = "Default engine with the best results, but can be slow"
     icon = "UV"
     property_group = UVGAMI_PG_optcuts
     classes = (
@@ -87,7 +87,7 @@ class OptcutsEngine(OptcutsInstall):
         if plane is None and (surface_modes == SURFACE_MODE_CODES["ORGANIC"]).all():
             return None
         restrictions = None
-        if self.paint_is_seam_cost(props):
+        if self.supports_guided:
             # optcuts puts fewer seams on vertices with a higher weight in this group
             painted = painted_weight_by_vertex(obj).items()
             restrictions = {
@@ -97,7 +97,7 @@ class OptcutsEngine(OptcutsInstall):
             obj,
             angle=SEAM_BORDER_TURN_DEGREES[props.priority],
             split_target=SPLIT_TARGETS[props.priority],
-            engine_args=bound_and_weight_args(props.priority, props.weight_value),
+            engine_args=bound_args(props.priority),
             weights=restrictions,
             surface_modes=surface_modes,
             material_indices=material_indices(obj.data)
@@ -127,7 +127,7 @@ class OptcutsEngine(OptcutsInstall):
             *self.command_prefix(ctx),
             "-i",
             str(input_path),
-            *bound_and_weight_args(priority, props.weight_value),
+            *bound_args(priority),
         ]
 
     def build_shared_args(self, ctx, input_path, props, threads):
@@ -137,7 +137,7 @@ class OptcutsEngine(OptcutsInstall):
         cap = ["-t", str(threads)] if threads else []
         return [
             *self.command_prefix(ctx),
-            *bound_and_weight_args(props.priority, props.weight_value),
+            *bound_args(props.priority),
             *cap,
         ]
 
